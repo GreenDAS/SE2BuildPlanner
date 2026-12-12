@@ -1,0 +1,16 @@
+bin/
+obj/
+dist/
+.vs/
+*.user
+Game2Dir.local.props
+*.local.props
+*.log
+logs/
+0Harmony.dll
+*.zip
+
+# Editor and dev-only files (not needed to build or use the plugin)
+.vscode/
+*.code-workspace
+PROGRESS.md
