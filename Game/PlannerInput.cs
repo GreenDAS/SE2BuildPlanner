@@ -7,6 +7,17 @@ using SE2Core;
 
 namespace SE2BuildPlanner.Game;
 
+/// <summary>
+/// The planner's keys and what each press does (defaults, SE1 style):
+///   Right mouse (with a welder, aiming at a block)   queue the block
+///   Ctrl + right mouse                               remove one of that block type from the queue
+///   Middle mouse (aiming at a conveyor port)         withdraw the queue's components
+///   Ctrl + middle mouse                              withdraw a full set and keep the queue
+///   Shift + middle mouse                             send the queue to production (Ctrl: 10 sets)
+///   Numpad -   clear the queue      Numpad 0   remove the last block      Numpad +   show/hide the HUD
+/// The keys are read on the input thread; the actual work is requested from PlannerGame, which
+/// does it on the game's own thread.
+/// </summary>
 internal static class PlannerInput
 {
     // Defaults; players rebind them in keys.json next to the DLL.
@@ -19,10 +30,13 @@ internal static class PlannerInput
     private const string RemoveLastDefault = "Keyboard::Numpad0";
     private const string HudDefault = "Keyboard::NumpadAdd";
 
+    // The keys, created once the input system exists.
     private static Key? _queue, _withdraw, _mod, _produce, _clear, _removeLast, _hud;
-    private static InputDeviceManager? _subscribed;
+    private static InputDeviceManager? _subscribed;   // the input system we listen to
+    // Windows virtual-key codes of the two modifiers (0 when the modifier is a mouse button).
     private static int _modVk, _produceVk;
 
+    // Windows' own "is this key down right now?" call, used as a second check for modifiers.
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
 
@@ -31,8 +45,10 @@ internal static class PlannerInput
 
     // Game actions to block (GUID strings) and until when: set on a handled press, cleared on release.
     private static volatile HashSet<Guid> _swallow = new();
-    private static bool _swallowQueue, _swallowWithdraw;
+    private static bool _swallowQueue, _swallowWithdraw;   // true while that key's press is ours
 
+    /// <summary>One rebindable key: its input, whether it's a mouse button, and whether it was
+    /// down last frame (to detect the moment it's pressed).</summary>
     private sealed class Key(string id, string def)
     {
         public readonly DigitalInput Input = PluginKeys.Get(id, def);
@@ -48,6 +64,7 @@ internal static class PlannerInput
             return pressed;
         }
 
+        /// <summary>Is the key held down right now?</summary>
         public bool Read(InputDeviceManager dm)
         {
             var device = Mouse ? dm.Mouse : dm.Keyboard;
@@ -62,7 +79,8 @@ internal static class PlannerInput
         try { dm = Singleton<InputDeviceManager>.Instance; }
         catch { return; } // input system not up yet - try again next tick
         if (dm == null || ReferenceEquals(dm, _subscribed))
-            return;
+            return;   // already listening to this one
+        // Resolve every key once (keys.json or the default).
         _queue ??= new Key("queue", QueueDefault);
         _withdraw ??= new Key("withdraw", WithdrawDefault);
         _mod ??= new Key("modifier", ModifierDefault);
@@ -72,6 +90,7 @@ internal static class PlannerInput
         _clear ??= new Key("clearQueue", ClearDefault);
         _removeLast ??= new Key("removeLast", RemoveLastDefault);
         _hud ??= new Key("toggleHud", HudDefault);
+        // Move our listener to this input system (it runs every frame before the game reads input).
         if (_subscribed != null)
             _subscribed.OnBeforeProcessInput -= OnBeforeProcessInput;
         dm.OnBeforeProcessInput += OnBeforeProcessInput;
@@ -81,6 +100,7 @@ internal static class PlannerInput
                   $"HUD={PluginKeys.Label("toggleHud", HudDefault)}");
     }
 
+    /// <summary>Stop listening to the keyboard and mouse.</summary>
     public static void Unsubscribe()
     {
         if (_subscribed != null)
@@ -88,11 +108,14 @@ internal static class PlannerInput
         _subscribed = null;
     }
 
+    /// <summary>Input thread, every frame, before the game handles input: read our keys, turn
+    /// presses into requests, and decide which game actions to block this frame.</summary>
     private static void OnBeforeProcessInput(InputDeviceManager dm) => Hooks.Input.Run(() =>
     {
         if (_queue == null || _withdraw == null || _mod == null || _produce == null || _clear == null || _removeLast == null || _hud == null)
             return;
 
+        // Read every key every frame, so each one's "was down" state stays correct.
         bool queuePressed = _queue.Pressed(dm);
         bool withdrawPressed = _withdraw.Pressed(dm);
         bool clearPressed = _clear.Pressed(dm);
@@ -105,13 +128,17 @@ internal static class PlannerInput
         if (_swallowWithdraw && !_withdraw.Down)
             _swallowWithdraw = false;
 
+        // Only act while playing: not in a menu, the terminal or chat, and only inside a world.
         if (!PlannerGame.UiOpen && PlannerHud.InWorld)
         {
+            // What the player is looking at, as last worked out on the game thread.
             var aim = PlannerGame.Aim;
             bool mod = _mod.Read(dm) || WinKeyDown(_modVk);
             bool produce = _produce.Read(dm) || WinKeyDown(_produceVk); // Shift+withdraw: send the queue to assemblers (SE1)
             if (queuePressed && mod)
                 Log.Write($"Remove pressed (Ctrl + queue key): aiming at a queueable block with a welder = {aim.CanUnqueue} ({aim.Label}).");
+            // Queue key: queue the aimed block, or with the modifier remove one of it. Only block the
+            // game's own right-click when we actually did something with it.
             if (queuePressed)
             {
                 if (mod && aim.CanUnqueue)
@@ -125,6 +152,7 @@ internal static class PlannerInput
                     _swallowQueue = true;
                 }
             }
+            // Withdraw key at a conveyor port with something queued: produce (Shift) or withdraw.
             if (withdrawPressed && produce && aim.AtPort && Planner.Count > 0)
             {
                 Log.Write($"Produce pressed: {(mod ? "10 sets" : "1 set")}.");
@@ -137,6 +165,7 @@ internal static class PlannerInput
                 PlannerGame.Request(mod ? RequestKind.WithdrawKeep : RequestKind.Withdraw);
                 _swallowWithdraw = true;
             }
+            // The numpad keys only change the plugin's own queue and HUD, so they run right here.
             if (clearPressed && Planner.Count > 0)
             {
                 Planner.Clear();
@@ -151,6 +180,8 @@ internal static class PlannerInput
                 PlannerHud.Hidden = !PlannerHud.Hidden;
         }
 
+        // Publish which game actions to block this frame (read by ShouldDispatch). A new set is
+        // swapped in whole, so the other thread never sees it half built.
         var set = new HashSet<Guid>();
         if (_swallowQueue)
             AddAll(set, PlannerConfig.Current.SwallowOnQueue);
@@ -159,6 +190,7 @@ internal static class PlannerInput
         _swallow = set;
     });
 
+    /// <summary>Adds the action GUIDs from planner.json to the set (bad entries are skipped).</summary>
     private static void AddAll(HashSet<Guid> set, List<string> ids)
     {
         foreach (var s in ids)

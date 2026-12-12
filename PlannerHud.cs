@@ -9,14 +9,19 @@ using SE2Core;
 
 namespace SE2BuildPlanner;
 
+/// <summary>
+/// The on-screen panel listing the queue and the components it needs. It is a semi-transparent
+/// box added to the game window's overlay layer (above the game, ignores the mouse), and a timer
+/// refreshes it four times a second from <see cref="Planner.Hud"/>.
+/// </summary>
 internal static class PlannerHud
 {
-    private static Border? _panel;
-    private static StackPanel? _list;
-    private static TextBlock? _note;
-    private static DispatcherTimer? _timer;
-    private static HudSnapshot? _shown;
-    private static int _started;
+    private static Border? _panel;          // the dark box
+    private static StackPanel? _list;       // one text line per queue/component line
+    private static TextBlock? _note;        // the yellow notification under the list
+    private static DispatcherTimer? _timer; // UI-thread timer that calls Refresh()
+    private static HudSnapshot? _shown;     // the snapshot currently drawn (skip redraws when unchanged)
+    private static int _started;            // 1 once building has started (Interlocked guard)
 
     /// <summary>Visible only while in a world (set from the engine thread).</summary>
     public static volatile bool InWorld;
@@ -28,6 +33,7 @@ internal static class PlannerHud
     /// <summary>The in-game (Esc) menu is open: hide the panel.</summary>
     public static volatile bool GameMenuOpen;
 
+    // True while the world has ticked within the last second.
     private static bool WorldLive => Environment.TickCount64 - Interlocked.Read(ref LastWorldTick) < 1000;
 
     /// <summary>Toggled by the HUD key.</summary>
@@ -36,8 +42,10 @@ internal static class PlannerHud
     /// <summary>Safe from any thread; builds the overlay on the UI thread once.</summary>
     public static void EnsureStarted()
     {
+        // Interlocked.Exchange sets _started to 1 and tells us if it already was: only the first caller builds.
         if (!PlannerConfig.Current.ShowHud || Interlocked.Exchange(ref _started, 1) == 1)
             return;
+        // The game's UI isn't up yet: undo the flag and try again on a later tick.
         if (Application.Current == null)
         {
             Interlocked.Exchange(ref _started, 0);
@@ -54,6 +62,7 @@ internal static class PlannerHud
         });
     }
 
+    /// <summary>UI thread: creates the panel and its timer and adds them to the game window.</summary>
     private static void Build()
     {
         var window = (Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;
@@ -62,6 +71,7 @@ internal static class PlannerHud
             Interlocked.Exchange(ref _started, 0); // try again on the next tick
             return;
         }
+        // The overlay layer draws above everything else in the window.
         var layer = OverlayLayer.GetOverlayLayer(window);
         if (layer == null)
         {
@@ -69,6 +79,7 @@ internal static class PlannerHud
             return;
         }
 
+        // Build: a dark rounded box holding the list and the yellow notification line.
         var cfg = PlannerConfig.Current;
         _list = new StackPanel { Orientation = Avalonia.Layout.Orientation.Vertical };
         _note = new TextBlock
@@ -91,6 +102,7 @@ internal static class PlannerHud
             IsHitTestVisible = false,
             IsVisible = false,
         };
+        // Position from planner.json, measured from the window's top-right corner.
         Canvas.SetRight(_panel, cfg.HudRight);
         Canvas.SetTop(_panel, cfg.HudTop);
         layer.Children.Add(_panel);
@@ -100,12 +112,14 @@ internal static class PlannerHud
         Log.Write("HUD overlay attached.");
     }
 
+    /// <summary>UI thread, every 250 ms: show or hide the panel and redraw it when the queue changed.</summary>
     private static void Refresh()
     {
         try
         {
             Planner.ExpireNotification();
             var snap = Planner.Hud;
+            // Show only in a running world, with no Esc menu, not hidden by the key, and with something to show.
             bool visible = InWorld && WorldLive && !GameMenuOpen && !Hidden && (snap.Lines.Count > 0 || snap.Notification != null);
             if (_panel == null || _list == null || _note == null)
                 return;
@@ -114,6 +128,7 @@ internal static class PlannerHud
                 return;
             _shown = snap;
 
+            // Redraw: first line (the title) bold and a bit bigger; "ok" lines green, the rest white.
             double size = PlannerConfig.Current.HudFontSize;
             _list.Children.Clear();
             for (int i = 0; i < snap.Lines.Count; i++)
@@ -139,6 +154,7 @@ internal static class PlannerHud
         }
     }
 
+    /// <summary>Removes the panel from the window (safe from any thread).</summary>
     public static void Stop()
     {
         if (_panel == null)

@@ -1,4 +1,6 @@
 // Rebindable keys for this plugin.
+// Every key the plugin listens to goes through this class, so a player can change it in a
+// keys.json file next to the DLL instead of rebuilding the plugin.
 using System.Text.Json;
 using Keen.VRage.Core.Input;
 
@@ -18,8 +20,11 @@ namespace SE2BuildPlanner;
 /// </summary>
 internal static class PluginKeys
 {
+    // Several threads may ask for keys; this lock guards the two dictionaries below.
     private static readonly object Lock = new();
+    // What keys.json says: key id -> key name. Loaded the first time any key is asked for.
     private static Dictionary<string, string>? _overrides;
+    // What each key id finally resolved to (or an error note). Written out to keys.log.
     private static readonly SortedDictionary<string, string> Resolved = new(StringComparer.Ordinal);
 
     /// <summary>A keyboard or mouse button. <paramref name="defaultInput"/> uses the game's names: "Keyboard::Numpad5", "Mouse::Middle".</summary>
@@ -28,6 +33,7 @@ internal static class PluginKeys
         string name = Resolve(id, defaultInput);
         if (TryDigital(name, out var input))
             return input;
+        // The name from keys.json isn't a real on/off key: note it in keys.log and fall back.
         Note(id, $"{name} is not a valid key - using {defaultInput}");
         return TryDigital(defaultInput, out input) ? input : default;
     }
@@ -57,11 +63,14 @@ internal static class PluginKeys
     public static string Label(string id, string defaultInput)
     {
         string name = Resolve(id, defaultInput);
+        // Drop the "Keyboard::" / "Mouse::" prefix for display.
         int sep = name.IndexOf("::", StringComparison.Ordinal);
         string key = sep < 0 ? name : name[(sep + 2)..];
         return name.StartsWith("Mouse::", StringComparison.Ordinal) ? $"{key} mouse" : key;
     }
 
+    /// <summary>Turns a game key name into an input the game can poll. Only on/off (digital)
+    /// buttons count; analog inputs such as mouse movement are rejected.</summary>
     private static bool TryDigital(string name, out DigitalInput input)
     {
         input = default;
@@ -74,6 +83,8 @@ internal static class PluginKeys
         return true;
     }
 
+    /// <summary>The key name to use for <paramref name="id"/>: the keys.json override if there is
+    /// one, otherwise the default. Logs it to keys.log whenever it changes.</summary>
     private static string Resolve(string id, string defaultInput)
     {
         lock (Lock)
@@ -89,8 +100,11 @@ internal static class PluginKeys
         }
     }
 
+    // The folder the plugin DLL was loaded from (keys.json and keys.log live there).
     private static string Folder => Path.GetDirectoryName(typeof(PluginKeys).Assembly.Location) ?? AppContext.BaseDirectory;
 
+    /// <summary>Reads keys.json, if present, into id -> key name. A broken file is reported in
+    /// keys.log and otherwise ignored, so the defaults still work.</summary>
     private static Dictionary<string, string> Load()
     {
         var map = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -99,6 +113,7 @@ internal static class PluginKeys
             string path = Path.Combine(Folder, "keys.json");
             if (!File.Exists(path))
                 return map;
+            // Be forgiving: allow trailing commas and // comments in the player's file.
             using var doc = JsonDocument.Parse(File.ReadAllText(path), new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
             foreach (var p in doc.RootElement.EnumerateObject())
                 if (p.Value.ValueKind == JsonValueKind.String)
@@ -111,6 +126,7 @@ internal static class PluginKeys
         return map;
     }
 
+    /// <summary>Records a problem with one key in keys.log.</summary>
     private static void Note(string id, string message)
     {
         lock (Lock)
@@ -120,6 +136,7 @@ internal static class PluginKeys
         }
     }
 
+    /// <summary>Rewrites keys.log with one "id = key" line per key.</summary>
     private static void WriteLog()
     {
         try { File.WriteAllLines(Path.Combine(Folder, "keys.log"), Resolved.Select(kv => $"{kv.Key} = {kv.Value}")); }

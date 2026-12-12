@@ -40,6 +40,8 @@ internal sealed record AimState(bool CanQueue, bool CanUnqueue, bool AtPort, str
     public static readonly AimState None = new(false, false, false, "");
 }
 
+/// <summary>What a key press asks the server tick to do:
+/// Queue / Unqueue the aimed block, Withdraw (WithdrawKeep = keep the queue), Produce 1 or 10 sets.</summary>
 internal enum RequestKind { Queue, Unqueue, Withdraw, WithdrawKeep, Produce, Produce10 }
 
 internal static class PlannerGame
@@ -50,10 +52,13 @@ internal static class PlannerGame
     internal static FieldInfo? TerminalScreenField; // SessionInGameUISessionComponent._terminalScreen (client)
     internal static FieldInfo? GameMenuField;       // SessionInGameUISessionComponent._inGameMenuScreen (client)
 
+    // Published for the input thread: what the player aims at, and whether a menu/terminal is open.
     public static volatile AimState Aim = AimState.None;
     public static volatile bool UiOpen;
 
+    // Key presses waiting for the next server tick (input thread adds, server thread takes).
     private static readonly ConcurrentQueue<RequestKind> Requests = new();
+    // Item GUID (as text) -> the game's item definition, for every item the queue mentions.
     private static readonly Dictionary<string, ItemDefinition> ItemDefs = new();
 
     // Client view, written by the client tick, read by the server tick.
@@ -63,12 +68,13 @@ internal static class PlannerGame
     private static bool _clientAtConveyorPort;
 
     // Server side state (server tick only).
-    private static Entity? _serverCharacter;
-    private static Entity? _lastClientCharacter;
-    private static volatile bool _wasInWorld;
-    private static int _serverTicks, _clientTicks;
-    private static bool _loggedServerTick, _loggedClientTick, _loggedCharacter;
+    private static Entity? _serverCharacter;       // the server's copy of the player's character
+    private static Entity? _lastClientCharacter;   // last client character found (to log changes once)
+    private static volatile bool _wasInWorld;      // true once a world ticked; Reset() then saves and unloads
+    private static int _serverTicks, _clientTicks; // tick counters, used to run work every Nth tick
+    private static bool _loggedServerTick, _loggedClientTick, _loggedCharacter;   // first-time log lines
 
+    /// <summary>Input thread: ask the next server tick to carry out a key press.</summary>
     public static void Request(RequestKind kind) => Requests.Enqueue(kind);
 
     /// <summary>Harmony postfix on Scene.Tick, both scenes. Throttled.</summary>
@@ -76,8 +82,11 @@ internal static class PlannerGame
     {
         var client = Sessions.Client;
         var server = Sessions.Server;
+        // Single player runs two scenes in one process: the client's (what you see) and the
+        // server's (the real game state). Each gets its own work.
         if (client != null && ReferenceEquals(scene, client.Scene))
         {
+            // Client work every 4th tick is plenty for aiming and menu checks.
             if (++_clientTicks % 4 == 0)
                 ClientTick(client);
         }
@@ -89,6 +98,12 @@ internal static class PlannerGame
 
     // ------------------------------------------------------------------ client
 
+    /// <summary>
+    /// Client thread. Works out three things the server can't know:
+    ///   1. which character is the local player's (and where it is),
+    ///   2. whether the player is looking at a conveyor port (the game's "use" action says so),
+    ///   3. whether a menu, the terminal, chat or another window has the mouse (keys paused).
+    /// </summary>
     private static void ClientTick(Session client)
     {
         if (!_loggedClientTick)
@@ -96,10 +111,12 @@ internal static class PlannerGame
             _loggedClientTick = true;
             Log.Write("Client tick hook running.");
         }
+        // Tell the HUD we're in a running world.
         PlannerHud.InWorld = true;
         Interlocked.Exchange(ref PlannerHud.LastWorldTick, Environment.TickCount64);
         _wasInWorld = true;
 
+        // 1. The local character: the one with the HUD component.
         Entity? character = null;
         foreach (var e in client.GetEntitiesOfType<CharacterHUDComponent>())
         {
@@ -128,6 +145,8 @@ internal static class PlannerGame
             Log.Write("Local character found on the client.");
         }
 
+        // 2. The character's interactor holds the action "E" would do now; UseConveyorAction
+        //    means the player is looking at a conveyor port.
         bool atPort = false;
         if (character != null && UseActionField != null)
         {
@@ -141,6 +160,7 @@ internal static class PlannerGame
             }
         }
 
+        // 3. Is the Esc menu or the terminal open? (Their private screen fields are null when closed.)
         bool uiOpen = false, gameMenu = false;
         if (TerminalScreenField != null || GameMenuField != null)
         {
@@ -165,6 +185,7 @@ internal static class PlannerGame
         UiOpen = uiOpen;
         PlannerHud.GameMenuOpen = gameMenu;
 
+        // Hand what we found to the server tick.
         lock (ClientLock)
         {
             _clientHasCharacter = character != null;
@@ -176,9 +197,14 @@ internal static class PlannerGame
 
     // ------------------------------------------------------------------ server
 
+    /// <summary>
+    /// Server thread. Finds the player's character here, reads what it aims at and holds,
+    /// publishes that as <see cref="Aim"/>, then carries out any key presses waiting in Requests.
+    /// </summary>
     private static void ServerTick(Session server)
     {
         _serverTicks++;
+        // Every 3rd tick is enough to keep Aim fresh, but a waiting key press is handled at once.
         bool hasRequest = !Requests.IsEmpty;
         if (!hasRequest && _serverTicks % 3 != 0)
             return;
@@ -188,6 +214,7 @@ internal static class PlannerGame
             Log.Write("Server tick hook running.");
         }
 
+        // Copy what the client tick found.
         bool hasChar;
         Vector3D pos;
         bool clientAtPort;
@@ -198,6 +225,7 @@ internal static class PlannerGame
             clientAtPort = _clientAtConveyorPort;
         }
 
+        // No character (dead, respawning, in a menu world): drop any presses, nothing to act on.
         if (!hasChar)
         {
             _serverCharacter = null;
@@ -215,13 +243,17 @@ internal static class PlannerGame
         }
 
         EnsureWorldLoaded(server);
+        // What is aimed at, and is the right tool in hand?
         var target = ReadTarget(character, clientAtPort);
         bool toolOk = ToolAllowsQueue(character);
+        // CanQueue: an unfinished block that still needs items. CanUnqueue: any block (to remove
+        // its type from the queue). AtPort: somewhere we can withdraw from.
         Aim = new AimState(
             target.QueueKind != null && target.Missing.Count > 0 && toolOk,
             target.QueueKind != null && toolOk,
             target.Port != null, target.Label);
 
+        // Carry out every waiting key press.
         while (Requests.TryDequeue(out var request))
         {
             switch (request)
@@ -250,14 +282,21 @@ internal static class PlannerGame
             }
         }
 
+        // Every 30 ticks (about half a second), refresh the HUD's "carried / needed" counts.
         if (_serverTicks % 30 == 0)
             PublishCarried(character);
     }
 
+    /// <summary>
+    /// The server's copy of the player's character: the server character standing where the client
+    /// says the player is. Kept between ticks while it stays within 3 m; otherwise the nearest
+    /// character within 5 m is picked again.
+    /// </summary>
     private static Entity? FindServerCharacter(Session server, Vector3D clientPos)
     {
         if (_serverCharacter != null)
         {
+            // Distances are compared squared (9 = 3 m, 25 = 5 m) to avoid square roots.
             try
             {
                 var p = _serverCharacter.Data.GetWorldTransform().Position;
@@ -291,19 +330,27 @@ internal static class PlannerGame
         return best;
     }
 
+    /// <summary>What the player aims at, worked out on the server.</summary>
     private sealed class Target
     {
-        public string Label = "";
+        public string Label = "";          // the block's name, for the log
         public string? QueueKind;          // "block" | "projection" | null
         public string BlockKey = ""; // block definition GUID: entries match by block type
         public string BlockName = "";
-        public List<(ItemDefinition Def, int Amount)> Missing = new();
+        public List<(ItemDefinition Def, int Amount)> Missing = new();   // items the block still needs
         public Entity? Port;               // block whose inventories / network we pull from
     }
 
+    /// <summary>
+    /// Reads what the character aims at. Two cases:
+    ///   - a real block: queueable if not fully built; a port if the client said so, or (setting)
+    ///     if it has a conveyor-connected inventory;
+    ///   - a projector's hologram block: queueable with the block's full component list.
+    /// </summary>
     private static Target ReadTarget(Entity character, bool clientAtPort)
     {
         var t = new Target();
+        // The game's own "what am I looking at" component on the character.
         InteractedEntityProviderServerComponent? provider = Find<InteractedEntityProviderServerComponent>(character);
         Entity? aimed = provider?.InteractedEntity;
         if (provider == null || aimed == null)
@@ -325,6 +372,8 @@ internal static class PlannerGame
             return t;
         }
 
+        // Not a block: maybe a projection. The aimed entity is then the projector's hologram, and
+        // the current interaction says which block of the blueprint is targeted.
         var projection = aimed.TryGet<ProjectionSourceComponent>();
         if (projection != null && projection.ProjectionData != null && provider.HasActiveInteraction)
         {
@@ -337,6 +386,7 @@ internal static class PlannerGame
                 t.QueueKind = "projection";
                 t.BlockKey = def.Guid.ToString();
                 t.BlockName = Name(def);
+                // Nothing is built yet, so it needs every component (amounts rounded up).
                 t.Missing = Merge(def.Items.Select(i => (i.Item, (int)Math.Ceiling((double)i.Amount))));
             }
         }
@@ -347,6 +397,8 @@ internal static class PlannerGame
     /// block's prepaid pool. Same sums IntegrityToolComponent.TransferEligibleItemsToPool uses.</summary>
     private static List<(ItemDefinition, int)> MissingForBlock(CubeBlockComponent block)
     {
+        // Ask the block definition which items take it from its current progress to fully built.
+        // (Buffer is the game's pooled list type; "using" returns it to the pool afterwards.)
         var need = new List<(ItemDefinition, int)>();
         using (Buffer<ItemAmount> buffer = default)
         {
@@ -357,6 +409,7 @@ internal static class PlannerGame
         }
         var merged = Merge(need);
 
+        // Subtract components already handed to the block but not yet welded in.
         if (PrepaidItemsField?.GetValue(block) is List<ItemAmount> prepaid)
         {
             foreach (var p in prepaid)
@@ -370,6 +423,7 @@ internal static class PlannerGame
         return merged;
     }
 
+    /// <summary>Combines duplicate items into one line each and drops empty ones.</summary>
     private static List<(ItemDefinition Def, int Amount)> Merge(IEnumerable<(ItemDefinition Def, int Amount)> items)
     {
         var list = new List<(ItemDefinition Def, int Amount)>();
@@ -386,6 +440,11 @@ internal static class PlannerGame
         return list;
     }
 
+    /// <summary>
+    /// Does what the character holds allow queueing (QueueTools in planner.json)?
+    ///   "any": always; "welderOrEmptyHands": a welder or nothing; default "welder": a welder only.
+    /// A welder is a tool whose integrity tool adds integrity (a grinder removes it).
+    /// </summary>
     private static bool ToolAllowsQueue(Entity character)
     {
         string mode = PlannerConfig.Current.QueueTools;
@@ -400,6 +459,7 @@ internal static class PlannerGame
         return false;
     }
 
+    /// <summary>Queue key: add the aimed block and its missing items to the queue.</summary>
     private static void DoQueue(Entity character, Target target)
     {
         if (target.QueueKind == null)
@@ -412,6 +472,8 @@ internal static class PlannerGame
             Planner.Notify("Hold a welder to queue blocks");
             return;
         }
+        // Turn game definitions into plain data for the queue, and remember each definition by id
+        // so a withdrawal can find it again.
         var needs = new List<ItemNeed>();
         foreach (var (def, amount) in target.Missing)
         {
@@ -425,6 +487,11 @@ internal static class PlannerGame
         PublishCarried(character);
     }
 
+    /// <summary>
+    /// Withdraw key at a port: move the queue's components from every inventory reachable over
+    /// conveyors into the character's inventory, then drop the queued blocks that are now fully
+    /// covered. keepQueue (Ctrl): pull a full set and leave the queue alone.
+    /// </summary>
     private static void DoWithdraw(Entity character, Target target, bool keepQueue)
     {
         if (target.Port == null)
@@ -447,6 +514,7 @@ internal static class PlannerGame
             return;
         }
 
+        // Where to start walking the conveyor network from.
         var starts = StartInventories(target.Port);
         if (starts.Count == 0)
         {
@@ -454,6 +522,8 @@ internal static class PlannerGame
             return;
         }
 
+        // For each needed item: take it from each source inventory into the character's inventories
+        // until we have enough. Once the character is full, stop pulling but keep counting what's missing.
         int pulled = 0;
         var missing = new List<string>();
         bool full = false;
@@ -477,6 +547,7 @@ internal static class PlannerGame
                     {
                         if (remaining <= 0)
                             break;
+                        // The game's own transfer: moves up to "remaining" of the item, returns how many moved.
                         int moved = (int)Math.Floor((double)source.TransferByDef(dest, def, null, remaining, true));
                         remaining -= moved;
                         pulled += moved;
@@ -494,10 +565,12 @@ internal static class PlannerGame
                 missing.Add($"{need.Name} x{remaining}");
         }
 
+        // Drop the queued blocks the player can now build in full.
         int removed = 0;
         if (!keepQueue)
             removed = Planner.RemoveSatisfied(CarriedAll(characterInvs));
 
+        // Message such as "Pulled 42 items, 2 block(s) done. Missing: Computer x8".
         string msg = $"Pulled {pulled} items";
         if (removed > 0)
             msg += $", {removed} block(s) done";
@@ -545,6 +618,8 @@ internal static class PlannerGame
             return;
         }
 
+        // For each needed item: either spread it over every block that can make it (default), or
+        // give it all to the first block that has a recipe and room in its queue.
         var queued = new List<string>();
         var cannot = new List<string>();
         string? where = null;
@@ -569,7 +644,8 @@ internal static class PlannerGame
             {
                 var recipe = FindRecipe(conv, def, out double perRun);
                 if (recipe == null)
-                    continue;
+                    continue;   // this block can't make the item
+                // A recipe run may make several items: run it enough times to cover the amount.
                 int times = Math.Max(1, (int)Math.Ceiling(amount / perRun));
                 if (!conv.TryEnqueueRecipe(recipe, times))
                     continue; // that assembler's queue is full: try the next one
@@ -602,6 +678,7 @@ internal static class PlannerGame
     /// </summary>
     private static int Spread(List<ItemConverterComponent> converters, ItemDefinition def, int amount, HashSet<ItemConverterComponent> used)
     {
+        // The blocks that can make this item, with their recipe and how many one run makes.
         var makers = new List<(ItemConverterComponent Conv, ItemRecipeDefinition Recipe, double PerRun)>();
         foreach (var conv in converters)
         {
@@ -615,6 +692,7 @@ internal static class PlannerGame
         // makers that still accept. Stops when everything is placed or nobody accepts any more.
         while (left > 0 && makers.Count > 0)
         {
+            // Example: 10 items over 3 blocks -> shares 4, 3, 3.
             int n = makers.Count, share = left / n, extra = left % n;
             var accepted = new List<(ItemConverterComponent, ItemRecipeDefinition, double)>();
             int placedThisPass = 0;
@@ -638,7 +716,7 @@ internal static class PlannerGame
             placed += placedThisPass;
             left = amount - placed;
             if (accepted.Count == makers.Count && placedThisPass == 0)
-                break;
+                break;   // nothing changed this pass: stop rather than loop forever
             if (accepted.Count == makers.Count)
                 continue; // nobody refused: loop ends because left <= 0 (rounding up covers it)
             makers = accepted;
@@ -647,6 +725,8 @@ internal static class PlannerGame
         return Math.Min(placed, amount);
     }
 
+    /// <summary>The first recipe of this production block that outputs <paramref name="item"/>,
+    /// and how many of it one run makes (<paramref name="perRun"/>). Null if it can't make it.</summary>
     private static ItemRecipeDefinition? FindRecipe(ItemConverterComponent conv, ItemDefinition item, out double perRun)
     {
         perRun = 1;
@@ -665,13 +745,15 @@ internal static class PlannerGame
         return null;
     }
 
+    /// <summary>A block's type name for messages ("Assembler").</summary>
     private static string BlockLabel(Entity e)
     {
         var b = e.TryGet<CubeBlockComponent>();
         return b != null ? Name(b.Definition) : "assembler";
     }
 
-    /// <summary>Inventories of the port block; if it has none (a plain conveyor/port block), any    /// conveyor-connected inventory on the same grid stands in as the network's start.</summary>
+    /// <summary>Inventories of the port block; if it has none (a plain conveyor/port block), any
+    /// conveyor-connected inventory on the same grid stands in as the network's start.</summary>
     private static List<InventoryComponent> StartInventories(Entity port)
     {
         var list = All<InventoryComponent>(port).Where(i => i.ConveyorSystem != null).ToList();
@@ -705,6 +787,8 @@ internal static class PlannerGame
     /// <summary>Start inventories, then everything reachable over conveyors that contains the item.</summary>
     private static List<InventoryComponent> Sources(List<InventoryComponent> starts, ItemDefinition def, List<InventoryComponent> exclude)
     {
+        // "seen" stops an inventory being listed twice, and keeps the character's own
+        // inventories out (we never withdraw from ourselves).
         var seen = new HashSet<InventoryComponent>(ReferenceEqualityComparer.Instance);
         foreach (var e in exclude)
             seen.Add(e);
@@ -713,6 +797,7 @@ internal static class PlannerGame
         {
             if (seen.Add(start) && start.CountItem(def) > 0)
                 result.Add(start);
+            // The game's own conveyor search: every inventory connected to "start" that holds the item.
             var en = ConveyorSystemComponent.IterateReachableInventories(start, def, false, true);
             try
             {
@@ -731,6 +816,7 @@ internal static class PlannerGame
         return result;
     }
 
+    /// <summary>How many whole items of this type the given inventories hold.</summary>
     private static int Carried(List<InventoryComponent> invs, ItemDefinition def)
     {
         double sum = 0;
@@ -739,6 +825,7 @@ internal static class PlannerGame
         return (int)Math.Floor(sum);
     }
 
+    /// <summary>Carried count for every item the queue knows about, by item id.</summary>
     private static Dictionary<string, int> CarriedAll(List<InventoryComponent> invs)
     {
         var map = new Dictionary<string, int>();
@@ -747,6 +834,7 @@ internal static class PlannerGame
         return map;
     }
 
+    /// <summary>Sends the character's carried counts to the HUD (skipped while the queue is empty).</summary>
     private static void PublishCarried(Entity character)
     {
         if (Planner.Count == 0)
@@ -754,6 +842,7 @@ internal static class PlannerGame
         Planner.SetCarried(CarriedAll(All<InventoryComponent>(character)));
     }
 
+    /// <summary>Does the block have an inventory connected to a conveyor network?</summary>
     private static bool HasConveyorInventory(Entity e)
     {
         foreach (var c in e.Components)
@@ -772,6 +861,7 @@ internal static class PlannerGame
         return null;
     }
 
+    /// <summary>Every component of type T (or a subclass) on an entity; a character can have several inventories.</summary>
     private static List<T> All<T>(Entity e) where T : class
     {
         var list = new List<T>();
@@ -781,6 +871,7 @@ internal static class PlannerGame
         return list;
     }
 
+    /// <summary>A block type's display name, with fallbacks if the localised name is missing.</summary>
     private static string Name(CubeBlockDefinition def)
     {
         try
@@ -793,6 +884,7 @@ internal static class PlannerGame
         try { return def.UIData.Name.ToString(); } catch { return "Block"; }
     }
 
+    /// <summary>An item's display name; falls back to the first 8 characters of its GUID.</summary>
     private static string Name(ItemDefinition def)
     {
         try
@@ -805,6 +897,7 @@ internal static class PlannerGame
         return def.Guid.ToString()[..8];
     }
 
+    // The id of the world whose queue is loaded (null = none yet).
     private static string? _loadedWorld;
 
     /// <summary>First server tick in a world: load that world's saved queue (once).</summary>
@@ -831,6 +924,8 @@ internal static class PlannerGame
         Log.Write($"Queue for world {key}: loaded {Planner.Count} entries" + (skipped > 0 ? $", skipped {skipped} whose items no longer exist (original kept as .bak)." : skipped < 0 ? " (saved file was unreadable, kept as .bak)." : "."));
     }
 
+    /// <summary>A stable id for the current world, used as its queue file name: the save's
+    /// persistent GUID, else its save name, else "world".</summary>
     private static string WorldKey(Session server)
     {
         string key = "world";
@@ -866,6 +961,7 @@ internal static class PlannerGame
     /// <summary>World unloaded: forget everything tied to it.</summary>
     public static void Reset()
     {
+        // Only once per world: the queue file is already up to date, so just unload it.
         if (_wasInWorld)
         {
             _wasInWorld = false;

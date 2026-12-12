@@ -19,16 +19,25 @@ internal sealed record HudSnapshot(IReadOnlyList<string> Lines, string? Notifica
 /// </summary>
 internal static class Planner
 {
+    // Every method takes this lock: the queue is used from the server, input and UI threads.
     private static readonly object Lock = new();
+    // The queued blocks, oldest first.
     private static readonly List<PlannerEntry> Entries = new();
+    // How many of each needed item (by item GUID) the player carries right now, for the HUD.
     private static Dictionary<string, int> _carried = new();
+    // A short message shown under the queue ("Queued Armor Block (3/16)") and when it disappears.
     private static string? _notification;
     private static DateTime _notificationUntil;
 
+    // The latest HUD content. Rebuilt under the lock, then swapped in whole, so the UI thread can
+    // read it at any time without locking.
     public static volatile HudSnapshot Hud = new(Array.Empty<string>(), null);
 
+    /// <summary>How many blocks are queued.</summary>
     public static int Count { get { lock (Lock) return Entries.Count; } }
 
+    /// <summary>Adds a block to the end of the queue. Fails when the queue is full or the block
+    /// needs nothing; <paramref name="message"/> says what happened either way.</summary>
     public static bool TryAdd(PlannerEntry entry, out string message)
     {
         lock (Lock)
@@ -80,6 +89,7 @@ internal static class Planner
         }
     }
 
+    /// <summary>Is at least one block of this type queued?</summary>
     public static bool Contains(string blockKey)
     {
         lock (Lock)
@@ -90,12 +100,14 @@ internal static class Planner
     // The queue is kept per world in %APPDATA%\SpaceEngineers2\BuildPlanner\queues\<world>.json
     // (never in the world save). Saved on every change.
 
+    // Which world's queue is loaded (null = none, so nothing is saved).
     private static string? _worldKey;
     private static readonly JsonSerializerOptions SaveOptions = new() { WriteIndented = true };
 
     private static string QueueFolder => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SpaceEngineers2", "BuildPlanner", "queues");
 
+    /// <summary>The queue file for a world. Characters Windows doesn't allow in file names become "_".</summary>
     private static string FileFor(string worldKey)
     {
         var safe = new string(worldKey.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c).ToArray());
@@ -117,6 +129,8 @@ internal static class Planner
                 if (File.Exists(path))
                 {
                     var saved = JsonSerializer.Deserialize<List<PlannerEntry>>(File.ReadAllText(path)) ?? new();
+                    // Keep each saved entry whose items still exist in the game (a mod may have
+                    // been removed), up to the current queue limit.
                     foreach (var e in saved)
                     {
                         if (e?.Items == null || !e.Items.All(i => i?.Id != null && known(i.Id)))
@@ -141,6 +155,7 @@ internal static class Planner
         }
     }
 
+    /// <summary>Copies the world's queue file to .bak (best effort).</summary>
     private static void Backup(string worldKey)
     {
         try
@@ -177,13 +192,16 @@ internal static class Planner
         }
     }
 
+    /// <summary>The queue changed: refresh the HUD and save the world's queue file.
+    /// Caller holds the lock.</summary>
     private static void Changed()
     {
         RebuildHud();
         if (_worldKey == null)
-            return;
+            return;   // not in a world: nothing to save to
         try
         {
+            // Write to a temp file, then swap it in, so a crash mid-write can't leave half a file.
             Directory.CreateDirectory(QueueFolder);
             string path = FileFor(_worldKey);
             string tmp = path + ".tmp";
@@ -196,6 +214,7 @@ internal static class Planner
         }
     }
 
+    /// <summary>Empties the queue (clear key).</summary>
     public static void Clear()
     {
         lock (Lock)
@@ -220,6 +239,7 @@ internal static class Planner
     {
         lock (Lock)
         {
+            // "pool" is what's left of the carried items after earlier entries took their share.
             var pool = new Dictionary<string, int>(carried);
             int removed = 0;
             for (int i = 0; i < Entries.Count; i++)
@@ -227,9 +247,10 @@ internal static class Planner
                 var entry = Entries[i];
                 bool covered = entry.Items.All(n => pool.TryGetValue(n.Id, out int have) && have >= n.Amount);
                 if (!covered)
-                    continue;
+                    continue;   // not enough for this one; later (smaller) entries may still fit
                 foreach (var n in entry.Items)
                     pool[n.Id] -= n.Amount;
+                // Remove it and step back one, so the loop doesn't skip the next entry.
                 Entries.RemoveAt(i--);
                 removed++;
             }
@@ -251,6 +272,7 @@ internal static class Planner
         }
     }
 
+    /// <summary>Shows a short message on the HUD for NotificationSeconds (planner.json).</summary>
     public static void Notify(string message)
     {
         lock (Lock)
@@ -274,6 +296,8 @@ internal static class Planner
         }
     }
 
+    /// <summary>Adds up the items of several entries into one list, one line per item type,
+    /// in the order each item type first appears.</summary>
     private static List<ItemNeed> Sum(IEnumerable<PlannerEntry> entries)
     {
         var order = new List<string>();
@@ -292,12 +316,23 @@ internal static class Planner
         return order.Select(id => new ItemNeed(id, totals[id].Name, totals[id].Amount)).ToList();
     }
 
+    /// <summary>
+    /// Rebuilds the HUD text from the queue. Looks like:
+    ///   BUILD PLANNER  3/16
+    ///     Light Armor Block x2
+    ///     Small Cargo Container
+    ///   Components (carried / needed):
+    ///     ok Steel Plate  25/25
+    ///        Computer  0/8
+    /// Lines starting with "  ok" are drawn green by the HUD. Caller holds the lock.
+    /// </summary>
     private static void RebuildHud()
     {
         var lines = new List<string>();
         if (Entries.Count > 0)
         {
             lines.Add($"BUILD PLANNER  {Entries.Count}/{PlannerConfig.Current.QueueLimit}");
+            // Same block queued several times: one line with "xN".
             foreach (var group in Entries.GroupBy(e => e.BlockName))
                 lines.Add(group.Count() > 1 ? $"  {group.Key} x{group.Count()}" : $"  {group.Key}");
             lines.Add("Components (carried / needed):");
@@ -338,10 +373,13 @@ internal sealed class PlannerConfig
     /// filling the first one. false = old behaviour (first block that accepts it).</summary>
     public bool SpreadProduction { get; set; } = true;
 
+    /// <summary>false = never show the HUD panel.</summary>
     public bool ShowHud { get; set; } = true;
+    /// <summary>HUD position: distance in pixels from the window's right edge and top edge.</summary>
     public double HudRight { get; set; } = 24;
     public double HudTop { get; set; } = 220;
     public double HudFontSize { get; set; } = 15;
+    /// <summary>How long a HUD message such as "Queued ..." stays up.</summary>
     public double NotificationSeconds { get; set; } = 4;
 
     /// <summary>Game input actions (GUIDs) blocked while the queue key press is handled by the planner.
@@ -352,9 +390,11 @@ internal sealed class PlannerConfig
     /// PaintBlock (middle mouse).</summary>
     public List<string> SwallowOnWithdraw { get; set; } = new() { "ba689cc1-83f3-4473-aef6-882607dd3467", "6a759ebb-23fa-4532-95b7-868d7753f927" };
 
+    // Loaded the first time anything asks for it, then kept for the whole run.
     private static PlannerConfig? _current;
     public static PlannerConfig Current => _current ??= Load();
 
+    // The folder the plugin DLL is in (planner.json lives there).
     private static string Folder => Path.GetDirectoryName(typeof(PlannerConfig).Assembly.Location) ?? AppContext.BaseDirectory;
 
     private static readonly JsonSerializerOptions Options = new()
@@ -365,6 +405,8 @@ internal sealed class PlannerConfig
         PropertyNameCaseInsensitive = true,
     };
 
+    /// <summary>Reads planner.json (or uses defaults), keeps the queue limit between 1 and 100,
+    /// and writes a default file on first run so players can see what to change.</summary>
     private static PlannerConfig Load()
     {
         string path = Path.Combine(Folder, "planner.json");
