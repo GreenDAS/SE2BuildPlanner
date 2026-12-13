@@ -19,7 +19,10 @@
 #        0Harmony-LICENSE.txt   Harmony's MIT licence, which has to travel with 0Harmony.dll
 #        launch.cmd, launch.ps1, find-game.ps1, built-for.txt
 #                               the double-click launcher and the game build it needs
-#        README.md              this repo's README, so the instructions travel with the zip
+#        README.txt             this repo's README as plain text, so the instructions travel
+#                               with the zip (players may have nothing that shows Markdown)
+#        LICENSE.txt            the plugin's MIT licence
+#        THIRD-PARTY-NOTICES.txt  Keen's MIT licence for SE2Core, which is compiled into the DLL
 #   3. Checks that nothing from the game ended up in it. The game's DLLs are referenced from
 #      the player's own install (Private=false in the .csproj), so they are never copied to
 #      bin, but this guards against a future reference change.
@@ -40,6 +43,24 @@ $name = "SE2BuildPlanner"
 # Steam launch options instead (see README).
 $withLauncher = $true
 
+# Players may not have anything that shows Markdown nicely, so notes in the zip are plain
+# .txt files. This turns README.md into readable plain text: headings get an underline,
+# links become "text (address)", and Markdown marks (**, `, code fences) are dropped.
+function ConvertTo-PlainText([string]$markdown) {
+    $lines = foreach ($line in ($markdown -replace "`r`n", "`n") -split "`n") {
+        if ($line -match '^\s*```') { continue }
+        $line = [regex]::Replace($line, '\[([^\]]+)\]\((#[^)]*)\)', '$1')        # links inside this page
+        $line = [regex]::Replace($line, '\[([^\]]+)\]\(([^)]+)\)', '$1 ($2)')    # other links
+        $line = $line.Replace('**', '').Replace('`', '')
+        if ($line -match '^(#{1,6})\s+(.*)$') {
+            $title = $Matches[2]
+            $title
+            $(if ($Matches[1].Length -eq 1) { '=' } else { '-' }) * $title.Length
+        } else { $line }
+    }
+    # CRLF line endings so old Notepad shows the lines correctly too.
+    return ($lines -join "`r`n")
+}
 # Before building anything for a release, make sure the code here is exactly what is on GitHub.
 if (-not $ZipOnly) {
     if (git -C $repo status --porcelain) { throw "There are uncommitted changes. Commit and push them first." }
@@ -65,7 +86,10 @@ Copy-Item (Join-Path $bin "0Harmony.dll") $stage
 $harmonyLicense = Join-Path $repo "tools\0Harmony-LICENSE.txt"
 if (-not (Test-Path $harmonyLicense)) { throw "tools\0Harmony-LICENSE.txt is missing; it must ship with 0Harmony.dll." }
 Copy-Item $harmonyLicense $stage
-Copy-Item (Join-Path $repo "README.md") $stage
+$readme = ConvertTo-PlainText (Get-Content (Join-Path $repo "README.md") -Raw -Encoding UTF8)
+[IO.File]::WriteAllText((Join-Path $stage "README.txt"), $readme, (New-Object Text.UTF8Encoding $false))
+Copy-Item (Join-Path $repo "LICENSE") (Join-Path $stage "LICENSE.txt")
+Copy-Item (Join-Path $repo "THIRD-PARTY-NOTICES.txt") $stage
 
 if ($withLauncher) {
     Copy-Item (Join-Path $repo "tools\launch.cmd") $stage
@@ -125,7 +149,7 @@ $body = @{
     tag_name         = $tag
     target_commitish = (git -C $repo rev-parse HEAD)
     name             = "$name $tag"
-    body             = "Ready to use: download **$name.zip** below, unzip it, and follow the README's `"Download and install`" steps. You don't need the source code files."
+    body             = "Ready to use: download **$name.zip** below, unzip it, and follow the steps in README.txt. You don't need the source code files."
 } | ConvertTo-Json
 $release = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$slug/releases" -Headers $headers -Body $body -ContentType "application/json"
 Invoke-RestMethod -Method Post -Uri "https://uploads.github.com/repos/$slug/releases/$($release.id)/assets?name=$name.zip" `

@@ -117,10 +117,10 @@ belong to [Keen Software House](https://www.keenswh.com/).
 The project was started from Keen's SE2 prototype plugin scaffold (the PrototypeEngineers
 skill in [Se2PrototypeHubandSkill](https://github.com/KeenSoftwareHouse/Se2PrototypeHubandSkill)),
 including the vendored `SE2Core\` folder (MIT licence, (c) Keen Software House s.r.o.; see
-THIRD-PARTY-NOTICES.md), and has been modified. This repository contains no
+THIRD-PARTY-NOTICES.txt), and has been modified. This repository contains no
 game files, game assets or decompiled game code: the game's DLLs are referenced from your own
 Steam install at build time.
 
 ## Licence
 
-The plugin's own code is MIT-licensed: see `LICENSE`. Keen's `SE2Core\` and template scripts keep their own MIT licence (`THIRD-PARTY-NOTICES.md`).
+The plugin's own code is MIT-licensed: see `LICENSE`. Keen's `SE2Core\` and template scripts keep their own MIT licence (`THIRD-PARTY-NOTICES.txt`).

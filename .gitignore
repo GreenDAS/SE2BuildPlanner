@@ -13,4 +13,8 @@ logs/
 # Editor and dev-only files (not needed to build or use the plugin)
 .vscode/
 *.code-workspace
-PROGRESS.md
+
+# Notes are working files (PROGRESS.md, research notes...): keep every Markdown file out
+# of the repo except README.md, which GitHub shows on the repo page. Notes for players are .txt.
+*.md
+!README.md
