@@ -6,18 +6,26 @@ Space Engineers 2 prototype plugin: Space Engineers 1's build planner. Queue the
 
 This is a prototype plugin, not part of the game. A plugin is code that runs inside Space
 Engineers 2 with the same access to your PC as any program you start, and it is not signed or
-checked by anyone. Only run it if you trust the person who gave you this zip, and back up any
+checked by anyone. Only run it if you trust where you got it from, and back up any
 save you care about first.
 
-## Try it
+## Download and install (no building needed)
 
-1. Unzip anywhere.
-2. Double-click `launch.cmd`. It finds Space Engineers 2 through Steam and starts it with the plugin.
+The ready-to-use plugin is in the [`Download`](Download) folder of this repo.
+
+1. On this page, click the green **Code** button, then **Download ZIP**, and unzip it anywhere.
+   (Or open the `Download` folder here and download each file with its download button.)
+2. Open the `Download` folder. Keep `SE2BuildPlanner.dll` and `0Harmony.dll` together in the same folder;
+   the plugin needs Harmony next to it.
+3. Double-click `launch.cmd`. It finds Space Engineers 2 through Steam and starts it with the plugin.
    If it can't find Steam, run `.\find-game.ps1 -SteamDir "<folder containing steam.exe>"` once in PowerShell.
-3. Load a world (use a COPY of a save while testing). Aim at an unfinished block or a projected (hologram) block with your hand welder and press Right Mouse. Then walk to a conveyor port or a cargo container on the same network and press Middle Mouse.
+4. Load a world (use a COPY of a save while testing). Aim at an unfinished block or a projected (hologram) block with your hand welder and press Right Mouse. Then walk to a conveyor port or a cargo container on the same network and press Middle Mouse.
 
-Prefer starting from Steam? Add this to the game's Launch Options instead:
-`-plugins:"C:\full\path\to\SE2BuildPlanner.dll"`
+Prefer starting from Steam? In your Steam library, right-click Space Engineers 2, choose
+**Properties**, and in **Launch Options** add the full path to the DLL:
+`-plugins:"C:\full\path\to\Download\SE2BuildPlanner.dll"`
+
+To run several plugins at once, list every DLL inside one `-plugins:"..."`, separated by semicolons.
 
 ## What it does
 
@@ -75,10 +83,29 @@ Start the game normally from Steam (without the `-plugins:` argument, and remove
 Uses [Harmony](https://github.com/pardeike/Harmony) (`0Harmony.dll`), MIT licence - see
 `0Harmony-LICENSE.txt`.
 
-## Build from source
+## Build it yourself
 
-`run-game.ps1` builds, deploys a copy to `bin\Deploy` and launches the game.
-`package.ps1` makes the shareable zip in `dist\`.
+You only need this if you want to change the code: the `Download` folder already has a built copy.
+
+1. Install Space Engineers 2 from Steam. The build uses the game's DLLs from your own install;
+   none are included in this repo.
+2. Install the [.NET SDK](https://dotnet.microsoft.com/download), version 9 or newer
+   (the game runs on .NET 9).
+3. Download this repo (green **Code** button, then **Download ZIP**, or `git clone`), open
+   PowerShell in its folder and run:
+
+   ```powershell
+   dotnet build -c Release
+   ```
+
+   The first build finds the game through Steam by itself. `SE2BuildPlanner.dll` and `0Harmony.dll`
+   appear in `bin\Release\`. Use them like the files in `Download`.
+
+Handy scripts in the repo:
+
+- `run-game.ps1` builds, deploys a copy to `bin\Deploy` and launches the game.
+- `update-download.ps1` rebuilds Release and refreshes the `Download` folder.
+- `package.ps1` makes a shareable zip in `dist\`.
 
 ## Unofficial plugin and credits
 
