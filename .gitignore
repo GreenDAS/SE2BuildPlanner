@@ -14,7 +14,3 @@ logs/
 .vscode/
 *.code-workspace
 PROGRESS.md
-
-# The ready-to-use plugin zip (made by update-download.ps1) is committed on purpose:
-# the README links straight to it.
-!Download/SE2BuildPlanner.zip

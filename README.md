@@ -14,7 +14,8 @@ save you care about first.
 You only need the plugin zip below. The source code is separate: get it from the green **Code**
 button if you want it (see [Build it yourself](#build-it-yourself)).
 
-1. Download **[SE2BuildPlanner.zip](https://github.com/GreenDAS/SE2BuildPlanner/raw/main/Download/SE2BuildPlanner.zip)**. It holds only the plugin, no source code.
+1. Download **[SE2BuildPlanner.zip](https://github.com/GreenDAS/SE2BuildPlanner/releases/latest/download/SE2BuildPlanner.zip)**. It holds only the plugin, no source code.
+   (It's also on this repo's [Releases](https://github.com/GreenDAS/SE2BuildPlanner/releases) page, on the right.)
 2. Unzip it anywhere. Keep `SE2BuildPlanner.dll` and `0Harmony.dll` together in the same folder;
    the plugin needs Harmony next to it.
 3. Double-click `launch.cmd`. It finds Space Engineers 2 through Steam and starts it with the plugin.
@@ -104,7 +105,7 @@ You only need this if you want to change the code: the plugin zip above already 
 Handy scripts in the repo:
 
 - `run-game.ps1` builds, deploys a copy to `bin\Deploy` and launches the game.
-- `update-download.ps1` rebuilds Release and refreshes the plugin zip in `Download\`.
+- `publish-release.ps1 -Version <x.y.z>` builds the plugin zip and publishes it as a GitHub release.
 - `package.ps1` makes a shareable zip in `dist\`.
 
 ## Unofficial plugin and credits
