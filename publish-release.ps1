@@ -108,9 +108,18 @@ $remote = git -C $repo remote get-url origin
 if ($remote -notmatch 'github\.com[/:]([^/]+/[^/]+?)(\.git)?$') { throw "origin is not a GitHub repo: $remote" }
 $slug = $Matches[1]
 
-# Ask git for the saved GitHub sign-in. cmd's echo feeds git the request lines it expects.
-$cred = cmd /c "(echo protocol=https& echo host=github.com& echo.) | git credential fill"
-$token = ($cred | Where-Object { $_ -like 'password=*' }) -replace '^password=', ''
+# Ask git for the saved GitHub sign-in. git reads the request on its standard input; it's
+# written directly (not piped by PowerShell) so the lines arrive exactly as git expects them.
+$psi = New-Object Diagnostics.ProcessStartInfo "git", "credential fill"
+$psi.UseShellExecute = $false
+$psi.RedirectStandardInput = $true
+$psi.RedirectStandardOutput = $true
+$proc = [Diagnostics.Process]::Start($psi)
+$proc.StandardInput.Write("protocol=https`nhost=github.com`n`n")
+$proc.StandardInput.Close()
+$cred = $proc.StandardOutput.ReadToEnd() -split "`n"
+$proc.WaitForExit()
+$token = (($cred | Where-Object { $_ -like 'password=*' }) -replace '^password=', '').Trim()
 if (-not $token) { throw "No saved GitHub sign-in found. Push once with git so it signs you in, then try again." }
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
