@@ -6,6 +6,7 @@ using Keen.Game2.Client.GameSystems.Interaction;
 using Keen.Game2.Simulation.WorldObjects.CubeBlocks;
 using Keen.VRage.DCS.Scenes;
 using Keen.VRage.Input;
+using GreensUtil;
 using SE2Core;
 
 namespace SE2BuildPlanner.Game;
@@ -66,13 +67,13 @@ internal static class Hooks
         // is up can bind it to the wrong thread (black main menu).
         Hud.Run(() =>
         {
-            if (Sessions.Client != null && PlannerHud.InWorld)
+            if (Greens.Client != null && PlannerHud.InWorld)
                 PlannerHud.EnsureStarted();
         });
         Planner.Run(() =>
         {
             // World closed: save and forget its queue.
-            if (Sessions.Client == null)
+            if (Greens.Client == null)
                 PlannerGame.Reset();
         });
     }

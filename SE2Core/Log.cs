@@ -1,22 +1,28 @@
-// SE2Core - shared prototype core. VENDORED into each plugin's SE2Core\ folder.
-// The original lives in the prototype-engineers skill (core\) and changes only with a skill update;
-// scripts\update-core.ps1 then refreshes every project. Do not edit either copy.
-using System.Collections.Concurrent;
+// SE2Core - shared prototype core. VENDORED from the prototype-engineers skill (core\).
+//
+// LOCAL PATCH (SE2BuildPlanner, copied from StayCrouchedMP 2026-12-17; not from the skill):
+//  - 2026-12-15: one log file per plugin, overwritten each launch (Dan's rule).
+//  - 2026-12-15 (greensutil move): the log itself now lives in greensutil (GreensUtil.PluginLog). This
+//    file keeps the members SE2Core uses (Init, Write, Flush, Close, Short, Path) and forwards them.
+//    If GreensUtil.dll can't be loaded at all, lines still go to the same file, written directly, so
+//    the "put GreensUtil.dll first" message can be read.
+// A core update from the skill would overwrite this file: re-apply the patch.
+using System.Runtime.CompilerServices;
 
 namespace SE2Core;
 
 /// <summary>
-/// Thread-safe file log. Any thread may call <see cref="Write"/>; lines are queued and written by
-/// <see cref="Flush"/> (the plugin's pump calls it), so game threads never wait on disk.
-/// Output: %APPDATA%\SpaceEngineers2\&lt;Short&gt;\&lt;Short&gt;_&lt;time&gt;_&lt;pid&gt;.log - one file per process
-/// (the game starts twice, so the newest file is the real game).
-/// Never AllocConsole: a console window on the game's D3D12 present path can black-screen it.
+/// SE2Core's log, forwarding to greensutil's <c>PluginLog</c>:
+/// %APPDATA%\SpaceEngineers2\&lt;Short&gt;\&lt;Short&gt;.log, one file, started empty each launch.
+/// Any thread may call <see cref="Write"/>. Logging is best-effort and never throws.
 /// </summary>
 internal static class Log
 {
-    private static readonly ConcurrentQueue<string> Queue = new();
-    private static readonly object WriterLock = new();
-    private static StreamWriter? _writer;
+    // The greensutil PluginLog, kept as object so this class never needs GreensUtil.dll to load.
+    // Null when greensutil couldn't be loaded: then the fallback writer below is used.
+    private static object? _greensLog;
+    private static readonly object FallbackGate = new();
+    private static bool _fallbackStarted;
 
     public static string Short { get; private set; } = "Plugin";
     public static string? Path { get; private set; }
@@ -24,43 +30,71 @@ internal static class Log
     public static void Init(string shortName)
     {
         Short = shortName;
-        try
-        {
-            string dir = System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SpaceEngineers2", shortName);
-            Directory.CreateDirectory(dir);
-            Path = System.IO.Path.Combine(dir, $"{shortName}_{DateTime.Now:yyyyMMdd_HHmmss}_{Environment.ProcessId}.log");
-            lock (WriterLock)
-                _writer = new StreamWriter(Path, append: false) { AutoFlush = true };
-        }
-        catch
-        {
-            _writer = null; // logging is best-effort; never take down the game
-        }
+        Path = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SpaceEngineers2", shortName, shortName + ".log");
+        try { _greensLog = ViaGreens.Open(shortName); }
+        catch (Exception) { _greensLog = null; }   // GreensUtil.dll missing: fallback writer
     }
 
-    /// <summary>Queue a line. Prefixed with [Short] automatically.</summary>
-    public static void Write(string message) => Queue.Enqueue($"{DateTime.Now:HH:mm:ss.fff} [{Short}] {message}");
+    /// <summary>Queue a line. Prefixed with the time and [Short] automatically.</summary>
+    public static void Write(string message)
+    {
+        var log = _greensLog;
+        if (log != null)
+        {
+            try { ViaGreens.Write(log, message); return; }
+            catch (Exception) { }
+        }
+        WriteDirect($"{DateTime.Now:HH:mm:ss.fff} [{Short}] {message}");
+    }
 
+    /// <summary>Write queued lines to disk now (the plugin's pump calls this once a second).</summary>
     public static void Flush()
     {
-        lock (WriterLock)
+        var log = _greensLog;
+        if (log == null)
+            return;
+        try { ViaGreens.Flush(log); }
+        catch (Exception) { }
+    }
+
+    /// <summary>Game shutdown. greensutil closes the file itself; this only writes what is left.</summary>
+    public static void Close() => Flush();
+
+    /// <summary>Only used when GreensUtil.dll can't be loaded: write the line straight to the same file
+    /// (emptied on the first line, like PluginLog does).</summary>
+    private static void WriteDirect(string line)
+    {
+        if (Path == null)
+            return;
+        lock (FallbackGate)
         {
-            while (Queue.TryDequeue(out var line))
+            try
             {
-                try { _writer?.WriteLine(line); }
-                catch { }
+                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Path)!);
+                if (_fallbackStarted)
+                    File.AppendAllText(Path, line + Environment.NewLine);
+                else
+                {
+                    File.WriteAllText(Path, line + Environment.NewLine);
+                    _fallbackStarted = true;
+                }
             }
+            catch (Exception) { }
         }
     }
 
-    public static void Close()
+    /// <summary>The only code here that names greensutil types. Each method is never inlined, so a missing
+    /// GreensUtil.dll fails inside the caller's try/catch instead of when the caller is compiled.</summary>
+    private static class ViaGreens
     {
-        Flush();
-        lock (WriterLock)
-        {
-            try { _writer?.Dispose(); } catch { }
-            _writer = null;
-        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static object Open(string name) => GreensUtil.PluginLog.For(name);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static void Write(object log, string message) => ((GreensUtil.PluginLog)log).Write(message);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static void Flush(object log) => ((GreensUtil.PluginLog)log).Flush();
     }
 }

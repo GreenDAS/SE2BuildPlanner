@@ -26,6 +26,9 @@ internal sealed class PlannerEntry
 
     // Item GUID -> how many are still to be collected for this block. Only positive amounts are kept.
     private readonly Dictionary<string, int> _remaining = new();
+    // Item GUID -> how many items from the player's hands this block has taken so far (components, or
+    // raw resources when the welder was on raw), so removing the block frees exactly those. Not saved.
+    private readonly Dictionary<string, int> _credited = new();
 
     /// <summary>What is still left to collect, by item GUID (saved in the queue file).</summary>
     public IReadOnlyDictionary<string, int> Left => _remaining;
@@ -69,22 +72,75 @@ internal sealed class PlannerEntry
     public int StillNeeds(string itemId) => _remaining.GetValueOrDefault(itemId);
 
     /// <summary>How many of this item have been credited to the block so far.</summary>
-    public int Credited(string itemId) =>
-        Items.Where(n => n.Id == itemId).Sum(n => n.Amount) - StillNeeds(itemId);
+    public int Credited(string itemId) => _credited.GetValueOrDefault(itemId);
+
+    /// <summary>Every item this block has taken from the player's hands, by item GUID.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyDictionary<string, int> CreditedItems => _credited;
+
+    /// <summary>What is still left, in the welder's current mode: components, or (raw) the raw
+    /// resources the welder crafts them from (components without a welder recipe stay components).</summary>
+    public List<ItemNeed> RemainingFor(bool raw) => raw ? RawRecipes.ToRaw(Remaining) : Remaining.ToList();
+
+    /// <summary>A full set of what the block was missing when queued, in the welder's current mode.</summary>
+    public List<ItemNeed> FullSetFor(bool raw) => raw ? RawRecipes.ToRaw(Items) : Items.ToList();
 
     /// <summary>
-    /// Credits up to <paramref name="available"/> of an item to this block and returns how many it
-    /// took (never more than it still needs). The caller passes what's left on to the next block.
+    /// Credits items from <paramref name="pool"/> (by item GUID) to this block, taking them out of the
+    /// pool, and reports each item taken through <paramref name="onTaken"/>. Components in the pool
+    /// always count (the welder uses carried components first in either mode). When
+    /// <paramref name="raw"/> (welder on raw resources), raw resources then count too: each whole
+    /// recipe run the pool can pay for covers that many components.
     /// </summary>
-    public int Take(string itemId, int available)
+    public void TakeFrom(Dictionary<string, int> pool, bool raw, Action<string, int> onTaken)
     {
-        if (available <= 0 || !_remaining.TryGetValue(itemId, out int left))
-            return 0;
-        int taken = Math.Min(left, available);
-        if (taken == left)
-            _remaining.Remove(itemId);
+        foreach (var id in _remaining.Keys.ToList())
+        {
+            int n = Math.Min(_remaining[id], pool.GetValueOrDefault(id));
+            if (n <= 0)
+                continue;
+            Reduce(id, n);
+            Use(id, n, pool, onTaken);
+        }
+        if (!raw)
+            return;
+        foreach (var id in _remaining.Keys.ToList())
+        {
+            if (!RawRecipes.TryGet(id, out var recipe) || recipe.Inputs.Count == 0)
+                continue;
+            int left = _remaining[id];
+            // Runs still needed, limited by what the pool can pay for.
+            int runs = (int)Math.Ceiling(left / recipe.PerRun);
+            foreach (var input in recipe.Inputs)
+                if (input.Amount > 0)
+                    runs = Math.Min(runs, pool.GetValueOrDefault(input.Id) / input.Amount);
+            if (runs <= 0)
+                continue;
+            foreach (var input in recipe.Inputs)
+                Use(input.Id, runs * input.Amount, pool, onTaken);
+            int made = Math.Min(left, (int)Math.Floor(runs * recipe.PerRun));
+            if (made > 0)
+                Reduce(id, made);
+        }
+    }
+
+    /// <summary>This block now needs <paramref name="n"/> fewer of a component.</summary>
+    private void Reduce(string id, int n)
+    {
+        int left = _remaining[id] - n;
+        if (left <= 0)
+            _remaining.Remove(id);
         else
-            _remaining[itemId] = left - taken;
-        return taken;
+            _remaining[id] = left;
+    }
+
+    /// <summary>Takes <paramref name="n"/> of an item out of the pool and books it to this block.</summary>
+    private void Use(string id, int n, Dictionary<string, int> pool, Action<string, int> onTaken)
+    {
+        if (n <= 0)
+            return;
+        pool[id] = pool.GetValueOrDefault(id) - n;
+        _credited[id] = _credited.GetValueOrDefault(id) + n;
+        onTaken(id, n);
     }
 }

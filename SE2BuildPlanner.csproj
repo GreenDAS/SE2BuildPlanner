@@ -78,4 +78,17 @@
     </Reference>
   </ItemGroup>
 
+  <!-- greensutil (GreensUtil.dll, the shared helper plugin): build-time reference only, never copied
+       into bin or the release zip (Private=false). Players install GreensUtil separately and put
+       GreensUtil.dll FIRST in the -plugins: launch line. Override the path with -p:GreensUtilDll=... -->
+  <PropertyGroup>
+    <GreensUtilDll Condition="'$(GreensUtilDll)' == ''">$(MSBuildThisFileDirectory)..\Multiplayer\GreensUtil\bin\Deploy\GreensUtil.dll</GreensUtilDll>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="GreensUtil">
+      <HintPath>$(GreensUtilDll)</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
 </Project>

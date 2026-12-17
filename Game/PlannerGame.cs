@@ -30,6 +30,7 @@ using Keen.VRage.Library.Definitions;
 using Keen.VRage.Library.Mathematics;
 using Keen.VRage.Library.Memory;
 using Keen.VRage.Library.Utils;
+using GreensUtil;
 using SE2Core;
 
 namespace SE2BuildPlanner.Game;
@@ -80,8 +81,9 @@ internal static class PlannerGame
     /// <summary>Harmony postfix on Scene.Tick, both scenes. Throttled.</summary>
     public static void OnSceneTick(Scene scene)
     {
-        var client = Sessions.Client;
-        var server = Sessions.Server;
+        // greensutil keeps the current sessions (Greens.Client / Greens.Server).
+        var client = Greens.Client;
+        var server = Greens.Server;
         // Single player runs two scenes in one process: the client's (what you see) and the
         // server's (the real game state). Each gets its own work.
         if (client != null && ReferenceEquals(scene, client.Scene))
@@ -116,12 +118,17 @@ internal static class PlannerGame
         Interlocked.Exchange(ref PlannerHud.LastWorldTick, Environment.TickCount64);
         _wasInWorld = true;
 
-        // 1. The local character: the one with the HUD component.
-        Entity? character = null;
-        foreach (var e in client.GetEntitiesOfType<CharacterHUDComponent>())
+        // 1. The local character. By id first (greensutil's Player: the local player's identity ->
+        //    what it controls; null for a second or so after a world loads), then the fallbacks: the
+        //    character with the HUD component, then the character the local player controls.
+        Entity? character = LocalCharacterById(client);
+        if (character == null)
         {
-            character = e;
-            break;
+            foreach (var e in client.GetEntitiesOfType<CharacterHUDComponent>())
+            {
+                character = e;
+                break;
+            }
         }
         if (character == null)
         {
@@ -254,6 +261,9 @@ internal static class PlannerGame
             target.Port != null, target.Label);
 
         // Carry out every waiting key press.
+        // The welder's mode, read just before key presses so a withdrawal follows a fresh switch.
+        if (!Requests.IsEmpty)
+            UpdateWelderMode();
         while (Requests.TryDequeue(out var request))
         {
             switch (request)
@@ -282,9 +292,32 @@ internal static class PlannerGame
             }
         }
 
-        // Every 30 ticks (about half a second), refresh the HUD's "carried / needed" counts.
+        // Every 30 ticks (about half a second), follow the welder's mode and refresh the HUD's
+        // "carried / needed" counts.
         if (_serverTicks % 30 == 0)
+        {
+            UpdateWelderMode();
             PublishCarried(character);
+        }
+    }
+
+    /// <summary>
+    /// Server tick: reads the welder's raw / components mode (from the in-process server's per-player
+    /// data) and switches the whole queue to it (GreenDAS, 2026-12-17: swap on the fly). Says so on
+    /// the HUD when blocks are queued.
+    /// </summary>
+    private static void UpdateWelderMode()
+    {
+        var server = Greens.Server;
+        if (server == null || !WelderMode.TryRead(server, out bool raw))
+            return;   // can't be read right now: keep the last known mode
+        if (raw)
+            WelderMode.EnsureRecipes((id, def) => ItemDefs[id] = def);
+        if (!Planner.SetRaw(raw))
+            return;
+        Log.Write($"Welder mode: {(raw ? "raw resources" : "components")}.");
+        if (Planner.Count > 0)
+            Planner.Notify(raw ? "Welder on raw resources: the queue now lists ore" : "Welder on components: the queue now lists components");
     }
 
     /// <summary>
@@ -476,6 +509,11 @@ internal static class PlannerGame
         }
         // Turn game definitions into plain data for the queue, and remember each definition by id
         // so a withdrawal can find it again.
+        // The block keeps its needs as components. The queue shows, withdraws and credits them in
+        // the welder's current mode (raw resources or components, see WelderMode / RawRecipes), so
+        // the welder's recipe items must be known too.
+        WelderMode.EnsureRecipes((id, def) => ItemDefs[id] = def);
+        UpdateWelderMode();
         var needs = new List<ItemNeed>();
         foreach (var (def, amount) in target.Missing)
         {
@@ -487,7 +525,7 @@ internal static class PlannerGame
         var carried = PlannerConfig.Current.SubtractCarried ? CarriedAll(All<InventoryComponent>(character)) : null;
         Planner.TryAdd(new PlannerEntry(target.BlockKey, target.BlockName, needs), carried, out string msg);
         Planner.Notify(msg);
-        Log.Write($"Queue: {msg} [{string.Join(", ", needs.Select(n => $"{n.Name} x{n.Amount}"))}]");
+        Log.Write($"Queue: {msg} [{string.Join(", ", needs.Select(n => $"{n.Name} x{n.Amount}"))}] (welder on {(Planner.Raw ? "raw resources" : "components")})");
         PublishCarried(character);
     }
 
@@ -503,6 +541,15 @@ internal static class PlannerGame
         {
             Planner.Notify("Not at a conveyor port");
             return;
+        }
+        // First credit anything you already carry that no block has claimed (components and, with the
+        // welder on raw resources, ore), so a part picked up since queueing, or ore carried when the
+        // welder was switched, isn't fetched again.
+        if (PlannerConfig.Current.SubtractCarried && !keepQueue)
+        {
+            int done = Planner.CreditPull(CarriedAll(All<InventoryComponent>(character)), new Dictionary<string, int>(), includeUnclaimed: true);
+            if (done > 0)
+                Log.Write($"Withdraw: {done} block(s) already covered by what you carry.");
         }
         // Plain withdraw fetches what the queued blocks still need; Ctrl+withdraw a full set of every
         // queued block (GreenDAS), whatever was already credited.
@@ -610,7 +657,7 @@ internal static class PlannerGame
             Planner.Notify("Not at a conveyor port");
             return;
         }
-        var needs = Planner.TotalRemaining();   // what the queued blocks still need
+        var needs = Planner.TotalRemainingComponents();   // what the queued blocks still need, as components (assemblers can't make ore)
         if (needs.Count == 0)
         {
             Planner.Notify("Build planner queue is empty");
@@ -622,7 +669,7 @@ internal static class PlannerGame
         var aimedConv = Find<ItemConverterComponent>(target.Port);
         if (aimedConv != null && HasConveyorInventory(target.Port))
             converters.Add(aimedConv);
-        var grid = target.Port.GetTopLevelParent()?.TryGet<CubeGridComponent>();
+        var grid = PortGrid(target.Port, "Produce");
         grid?.VisitAllBlocksWithComponent<CubeBlockComponent>(b =>
         {
             var conv = Find<ItemConverterComponent>(b.Entity);
@@ -793,7 +840,7 @@ internal static class PlannerGame
         if (list.Count > 0)
             return list;
 
-        var grid = port.GetTopLevelParent()?.TryGet<CubeGridComponent>();
+        var grid = PortGrid(port, "Withdraw");
         if (grid != null)
         {
             InventoryComponent? found = null;
@@ -884,6 +931,32 @@ internal static class PlannerGame
         return false;
     }
 
+    /// <summary>Client thread: the local player's character by id (greensutil's Player.Local, then
+    /// what it controls). Null until greensutil knows the local player, or while respawning.</summary>
+    private static Entity? LocalCharacterById(Session client)
+    {
+        try { return Player.Local?.LocalCharacter(client); }
+        catch (Exception ex)
+        {
+            Log.Write($"Character lookup by id failed ({ex.GetType().Name}: {ex.Message}); using the fallbacks.");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Server thread: the grid a conveyor port sits on (greensutil Grid.FromEntity: the block's own grid,
+    /// found through the game's block-to-grid link). Null, with the reason logged, if it isn't on a grid.
+    /// </summary>
+    private static CubeGridComponent? PortGrid(Entity port, string what)
+    {
+        var grid = GreensUtil.Grid.FromEntity(port, out var why);
+        var component = grid?.Entity.TryGet<CubeGridComponent>();
+        if (component == null)
+            Log.Write($"{what}: the port's grid wasn't found ({(grid == null ? why : "no grid component")}).");
+        return component;
+    }
+
+
     // entity.TryGet<T>() throws for component types without a default tag (InventoryComponent):
     // scan the components instead.
     private static T? Find<T>(Entity e) where T : class
@@ -918,6 +991,9 @@ internal static class PlannerGame
     }
 
     /// <summary>An item's display name; falls back to the first 8 characters of its GUID.</summary>
+    /// <summary>An item's display name, for other classes (WelderMode).</summary>
+    internal static string ItemName(ItemDefinition def) => Name(def);
+
     private static string Name(ItemDefinition def)
     {
         try

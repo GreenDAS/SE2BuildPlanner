@@ -32,7 +32,9 @@
 #      "git credential fill". The token stays in memory and is only sent to GitHub.
 param(
     [Parameter(Mandatory = $true)][string]$Version,
-    [switch]$ZipOnly
+    [switch]$ZipOnly,
+    # Optional "what's new" text, put at the top of the release notes.
+    [string]$Notes = ""
 )
 $ErrorActionPreference = "Stop"
 $repo = $PSScriptRoot
@@ -83,6 +85,8 @@ New-Item -ItemType Directory $stage | Out-Null
 
 Copy-Item (Join-Path $bin "$name.dll") $stage
 Copy-Item (Join-Path $bin "0Harmony.dll") $stage
+# GreensUtil.dll is NOT bundled (Dan's rule, 2026-12-17): players install greensutil separately
+# from https://github.com/GreenDAS/GreensUtil/releases/latest and load it first in -plugins:.
 $harmonyLicense = Join-Path $repo "tools\0Harmony-LICENSE.txt"
 if (-not (Test-Path $harmonyLicense)) { throw "tools\0Harmony-LICENSE.txt is missing; it must ship with 0Harmony.dll." }
 Copy-Item $harmonyLicense $stage
@@ -110,6 +114,8 @@ if ($withLauncher) {
 # 3. Never publish game files: stop if a game assembly slipped in.
 $gameFiles = Get-ChildItem $stage -File | Where-Object { $_.Name -match '^(Game2|VRage|Avalonia|SpaceEngineers)' }
 if ($gameFiles) { throw "Game files found - they must never be published: $($gameFiles.Name -join ', ')" }
+# greensutil is its own release: stop if a copy slipped in.
+if (Test-Path (Join-Path $stage "GreensUtil.dll")) { throw "GreensUtil.dll must not be in the zip: players install greensutil separately." }
 
 # 4. Zip. Entry names are plain file names: Compress-Archive in Windows PowerShell 5.1 writes
 #    backslashes, which non-Windows unzip tools treat as part of the file name.
@@ -149,7 +155,10 @@ $body = @{
     tag_name         = $tag
     target_commitish = (git -C $repo rev-parse HEAD)
     name             = "$name $tag"
-    body             = "Ready to use: download **$name.zip** below, unzip it, and follow the steps in README.txt. You don't need the source code files."
+    body             = $(if ($Notes) { "$Notes`n`n" } else { "" }) +
+                       "Ready to use: download **$name.zip** below, unzip it, and follow the steps in README.txt. You don't need the source code files.`n`n" +
+                       "GreensUtil is NOT included: install it separately from https://github.com/GreenDAS/GreensUtil/releases/latest and load GreensUtil.dll first in ``-plugins:``.`n`n" +
+                       "Plugins should ideally not be used in Keen's playtests, because they can interfere with the data Keen collects there. Use them there at your own discretion."
 } | ConvertTo-Json
 $release = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$slug/releases" -Headers $headers -Body $body -ContentType "application/json"
 Invoke-RestMethod -Method Post -Uri "https://uploads.github.com/repos/$slug/releases/$($release.id)/assets?name=$name.zip" `

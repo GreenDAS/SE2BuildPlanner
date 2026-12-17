@@ -36,6 +36,10 @@ internal static class Planner
     // Not saved: after a world reload, items in hand count as unclaimed again.
     private static readonly Dictionary<string, int> _claimed = new();
     // A short message shown under the queue ("Queued Armor Block (3/16)") and when it disappears.
+    // The welder's current mode (GreenDAS, 2026-12-17): true = raw resources. Blocks keep their needs
+    // as components; the mode only changes how the queue is shown, pulled and credited, so switching
+    // the welder switches the whole queue at once.
+    private static bool _raw;
     private static string? _notification;
     private static DateTime _notificationUntil;
 
@@ -256,6 +260,14 @@ internal static class Planner
     public static List<ItemNeed> TotalRemaining()
     {
         lock (Lock)
+            return Sum(Entries.SelectMany(e => e.RemainingFor(_raw)));
+    }
+
+    /// <summary>What every queued block still needs as COMPONENTS, whatever the welder's mode. Send to
+    /// assembler uses this: assemblers make components, not ore.</summary>
+    public static List<ItemNeed> TotalRemainingComponents()
+    {
+        lock (Lock)
             return Sum(Entries.SelectMany(e => e.Remaining));
     }
 
@@ -263,7 +275,7 @@ internal static class Planner
     public static List<ItemNeed> TotalFullSet()
     {
         lock (Lock)
-            return Sum(Entries.SelectMany(e => e.Items));
+            return Sum(Entries.SelectMany(e => e.FullSetFor(_raw)));
     }
 
     /// <summary>
@@ -312,6 +324,23 @@ internal static class Planner
             _carried = carried;
             ShrinkClaims(carried);
             RebuildHud();
+        }
+    }
+
+    /// <summary>The welder's mode, as last seen (true = raw resources).</summary>
+    public static bool Raw { get { lock (Lock) return _raw; } }
+
+    /// <summary>The welder's mode was read (tick): switches the whole queue to it. Returns true when
+    /// it changed.</summary>
+    public static bool SetRaw(bool raw)
+    {
+        lock (Lock)
+        {
+            if (_raw == raw)
+                return false;
+            _raw = raw;
+            RebuildHud();
+            return true;
         }
     }
 
@@ -366,22 +395,15 @@ internal static class Planner
     {
         var pool = amounts.Where(p => p.Value > 0).ToDictionary(p => p.Key, p => p.Value);
         foreach (var entry in Entries)
-            foreach (var id in pool.Keys.ToList())
-            {
-                int taken = entry.Take(id, pool[id]);
-                if (taken == 0)
-                    continue;
-                pool[id] -= taken;
-                SetClaim(id, _claimed.GetValueOrDefault(id) + taken);
-            }
+            entry.TakeFrom(pool, _raw, (id, taken) => SetClaim(id, _claimed.GetValueOrDefault(id) + taken));
         return Entries.RemoveAll(e => e.IsDone);
     }
 
     /// <summary>A block was removed by hand: its credited items in hand are free for other blocks again.</summary>
     private static void Release(PlannerEntry entry)
     {
-        foreach (var id in entry.Items.Select(n => n.Id).Distinct())
-            SetClaim(id, _claimed.GetValueOrDefault(id) - entry.Credited(id));
+        foreach (var (id, n) in entry.CreditedItems)
+            SetClaim(id, _claimed.GetValueOrDefault(id) - n);
     }
 
     private static void SetClaim(string id, int amount)
@@ -428,12 +450,12 @@ internal static class Planner
         var lines = new List<string>();
         if (Entries.Count > 0)
         {
-            lines.Add($"BUILD PLANNER  {Entries.Count}/{PlannerConfig.Current.QueueLimit}");
+            lines.Add($"BUILD PLANNER  {Entries.Count}/{PlannerConfig.Current.QueueLimit}  ({(_raw ? "raw resources" : "components")})");
             // Same block queued several times: one line with "xN".
             foreach (var group in Entries.GroupBy(e => e.BlockName))
                 lines.Add(group.Count() > 1 ? $"  {group.Key} x{group.Count()}" : $"  {group.Key}");
             lines.Add("Still to get (in hand / left):");
-            foreach (var n in Sum(Entries.SelectMany(e => e.Remaining)))
+            foreach (var n in Sum(Entries.SelectMany(e => e.RemainingFor(_raw))))
             {
                 int have = Math.Max(0, _carried.GetValueOrDefault(n.Id) - _claimed.GetValueOrDefault(n.Id));
                 string mark = have >= n.Amount ? "  ok " : "     ";
