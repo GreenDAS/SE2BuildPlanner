@@ -9,9 +9,6 @@ Engineers 2 with the same access to your PC as any program you start, and it is 
 checked by anyone. Only run it if you trust where you got it from, and back up any
 save you care about first.
 
-**Playtests:** plugins should ideally not be used in Keen's playtests, because they can interfere
-with the data Keen collects there. If you use them in a playtest anyway, that is at your own discretion.
-
 ## Download and install (no building needed)
 
 **Needs greensutil:** this plugin requires `GreensUtil.dll` (greensutil, GreenDAS's shared helper plugin). GreensUtil is a **separate plugin and is not in this zip**: download it from **[GreensUtil releases](https://github.com/GreenDAS/GreensUtil/releases/latest)** and put `GreensUtil.dll` **first** in `-plugins:`, ahead of this plugin.

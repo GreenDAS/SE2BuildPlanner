@@ -157,8 +157,7 @@ $body = @{
     name             = "$name $tag"
     body             = $(if ($Notes) { "$Notes`n`n" } else { "" }) +
                        "Ready to use: download **$name.zip** below, unzip it, and follow the steps in README.txt. You don't need the source code files.`n`n" +
-                       "GreensUtil is NOT included: install it separately from https://github.com/GreenDAS/GreensUtil/releases/latest and load GreensUtil.dll first in ``-plugins:``.`n`n" +
-                       "Plugins should ideally not be used in Keen's playtests, because they can interfere with the data Keen collects there. Use them there at your own discretion."
+                       "GreensUtil is NOT included: install it separately from https://github.com/GreenDAS/GreensUtil/releases/latest and load GreensUtil.dll first in ``-plugins:``."
 } | ConvertTo-Json
 $release = Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$slug/releases" -Headers $headers -Body $body -ContentType "application/json"
 Invoke-RestMethod -Method Post -Uri "https://uploads.github.com/repos/$slug/releases/$($release.id)/assets?name=$name.zip" `
