@@ -277,7 +277,7 @@ internal static class PlannerGame
                     break;
                 case RequestKind.Produce:
                 case RequestKind.Produce10:
-                    DoProduce(target, request == RequestKind.Produce10 ? 10 : 1);
+                    DoProduce(character, target, request == RequestKind.Produce10 ? 10 : 1);
                     break;
             }
         }
@@ -459,7 +459,9 @@ internal static class PlannerGame
         return false;
     }
 
-    /// <summary>Queue key: add the aimed block and its missing items to the queue.</summary>
+    /// <summary>Queue key: add the aimed block and its missing items to the queue. Items you already
+    /// carry that no queued block has claimed are credited to the queue right away (oldest block
+    /// first), unless SubtractCarried is off in planner.json.</summary>
     private static void DoQueue(Entity character, Target target)
     {
         if (target.QueueKind == null)
@@ -481,7 +483,9 @@ internal static class PlannerGame
             ItemDefs[id] = def;
             needs.Add(new ItemNeed(id, Name(def), amount));
         }
-        Planner.TryAdd(new PlannerEntry(target.BlockKey, target.BlockName, needs), out string msg);
+        // Counted after ItemDefs has the new block's items, so they are included.
+        var carried = PlannerConfig.Current.SubtractCarried ? CarriedAll(All<InventoryComponent>(character)) : null;
+        Planner.TryAdd(new PlannerEntry(target.BlockKey, target.BlockName, needs), carried, out string msg);
         Planner.Notify(msg);
         Log.Write($"Queue: {msg} [{string.Join(", ", needs.Select(n => $"{n.Name} x{n.Amount}"))}]");
         PublishCarried(character);
@@ -489,8 +493,9 @@ internal static class PlannerGame
 
     /// <summary>
     /// Withdraw key at a port: move the queue's components from every inventory reachable over
-    /// conveyors into the character's inventory, then drop the queued blocks that are now fully
-    /// covered. keepQueue (Ctrl): pull a full set and leave the queue alone.
+    /// conveyors into the character's inventory, then credit what was pulled to the queued blocks,
+    /// oldest first, and drop the ones that have everything. keepQueue (Ctrl): pull a full set and
+    /// leave the queue alone.
     /// </summary>
     private static void DoWithdraw(Entity character, Target target, bool keepQueue)
     {
@@ -499,7 +504,9 @@ internal static class PlannerGame
             Planner.Notify("Not at a conveyor port");
             return;
         }
-        var needs = Planner.TotalNeeds();
+        // Plain withdraw fetches what the queued blocks still need; Ctrl+withdraw a full set of every
+        // queued block (GreenDAS), whatever was already credited.
+        var needs = keepQueue ? Planner.TotalFullSet() : Planner.TotalRemaining();
         if (needs.Count == 0)
         {
             Planner.Notify("Build planner queue is empty");
@@ -527,14 +534,20 @@ internal static class PlannerGame
         int pulled = 0;
         var missing = new List<string>();
         bool full = false;
+        var carriedBefore = new Dictionary<string, int>();   // what the character held before, per item GUID
+        var pulledById = new Dictionary<string, int>();      // what this withdrawal moved, per item GUID
         foreach (var need in needs)
         {
             if (!ItemDefs.TryGetValue(need.Id, out var def))
                 continue;
+            int have = Carried(characterInvs, def);
+            carriedBefore[need.Id] = have;
             int want = need.Amount;
+            // need.Amount is what the queued blocks still need. Items you carry that no block has
+            // claimed yet count towards it; claimed ones are already taken off need.Amount.
             // Ctrl+withdraw pulls a full set every time, whatever is already carried.
             if (PlannerConfig.Current.SubtractCarried && !keepQueue)
-                want -= Carried(characterInvs, def);
+                want -= Math.Max(0, have - Planner.Claimed(need.Id));
             if (want <= 0)
                 continue;
 
@@ -551,6 +564,7 @@ internal static class PlannerGame
                         int moved = (int)Math.Floor((double)source.TransferByDef(dest, def, null, remaining, true));
                         remaining -= moved;
                         pulled += moved;
+                        pulledById[need.Id] = pulledById.GetValueOrDefault(need.Id) + moved;
                     }
                     if (remaining <= 0)
                         break;
@@ -565,10 +579,11 @@ internal static class PlannerGame
                 missing.Add($"{need.Name} x{remaining}");
         }
 
-        // Drop the queued blocks the player can now build in full.
-        int removed = 0;
-        if (!keepQueue)
-            removed = Planner.RemoveSatisfied(CarriedAll(characterInvs));
+        // Credit what was pulled to the queued blocks, oldest first; blocks that now have everything
+        // leave the queue. With SubtractCarried on, unclaimed items you already carried count too.
+        // Ctrl+withdraw keeps the queue as it is.
+        int removed = keepQueue ? 0
+            : Planner.CreditPull(carriedBefore, pulledById, includeUnclaimed: PlannerConfig.Current.SubtractCarried);
 
         // Message such as "Pulled 42 items, 2 block(s) done. Missing: Computer x8".
         string msg = $"Pulled {pulled} items";
@@ -584,15 +599,18 @@ internal static class PlannerGame
     }
 
     /// <summary>SE1's Shift+withdraw: put the queued components (times <paramref name="sets"/>) into
-    /// production in assemblers on the port's grid. The planner queue is left as it is.</summary>
-    private static void DoProduce(Target target, int sets)
+    /// production in assemblers on the port's grid. The planner queue is left as it is.
+    /// Only the shortfall is produced: what the player already carries is taken off first
+    /// (Dan's bug report, 2026-12-15: it used to queue the full total). Set SubtractCarried to
+    /// false in planner.json to always produce the full amount.</summary>
+    private static void DoProduce(Entity character, Target target, int sets)
     {
         if (target.Port == null)
         {
             Planner.Notify("Not at a conveyor port");
             return;
         }
-        var needs = Planner.TotalNeeds();
+        var needs = Planner.TotalRemaining();   // what the queued blocks still need
         if (needs.Count == 0)
         {
             Planner.Notify("Build planner queue is empty");
@@ -625,11 +643,25 @@ internal static class PlannerGame
         string? where = null;
         bool spread = PlannerConfig.Current.SpreadProduction;
         var usedBlocks = new HashSet<ItemConverterComponent>();
+        // The player's own inventories, to count what they already carry.
+        var characterInvs = All<InventoryComponent>(character);
+        // Only items no queued block has claimed yet; claimed ones are already off TotalRemaining.
+        var unclaimed = Planner.Unclaimed(CarriedAll(characterInvs));
+        var covered = new List<string>();   // items the player already carries enough of
         foreach (var need in needs)
         {
             if (!ItemDefs.TryGetValue(need.Id, out var def))
                 continue;
+            // Needed for all the sets, minus what the player already carries (once, not per set).
+            // Example: 2 blocks need 10 Steel Plate, you carry 6 -> 4 are made (10 sets: 100 - 6 = 94).
             int amount = need.Amount * sets;
+            if (PlannerConfig.Current.SubtractCarried)
+                amount -= unclaimed.GetValueOrDefault(need.Id);
+            if (amount <= 0)
+            {
+                covered.Add(need.Name);
+                continue;   // already carrying enough of this item
+            }
             if (spread)
             {
                 int placed = Spread(converters, def, amount, usedBlocks);
@@ -662,6 +694,7 @@ internal static class PlannerGame
             where = usedBlocks.Count == 1 ? BlockLabel(usedBlocks.First().Entity) : $"{usedBlocks.Count} production blocks";
         string msg = queued.Count > 0
             ? $"Queued in {where ?? "assembler"}{(sets > 1 ? $" (x{sets})" : "")}: " + string.Join(", ", queued.Take(6)) + (queued.Count > 6 ? ", ..." : "")
+            : covered.Count > 0 && cannot.Count == 0 ? "You already carry everything the queue needs"
             : "Nothing could be queued for production";
         if (cannot.Count > 0)
             msg += ". No assembler here makes: " + string.Join(", ", cannot.Take(5)) + (cannot.Count > 5 ? ", ..." : "");

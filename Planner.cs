@@ -6,16 +6,21 @@ namespace SE2BuildPlanner;
 /// <summary>One item type a planned block still needs. Id = the item definition's GUID.</summary>
 internal sealed record ItemNeed(string Id, string Name, int Amount);
 
-/// <summary>One queued block: its block type (definition GUID), name and the items it was missing when
-/// it was queued.</summary>
-internal sealed record PlannerEntry(string BlockKey, string BlockName, IReadOnlyList<ItemNeed> Items);
-
 /// <summary>What the HUD shows. Immutable; replaced as a whole.</summary>
 internal sealed record HudSnapshot(IReadOnlyList<string> Lines, string? Notification);
 
 /// <summary>
 /// The queue (thread-safe). Server-tick code adds entries and applies withdrawals; the input
 /// thread only clears it; the HUD reads <see cref="Hud"/>.
+///
+/// Crediting (GreenDAS, 2026-12-17): each queued block keeps its own list of items still to collect
+/// (<see cref="PlannerEntry"/>). Items are handed out first in, first out: the oldest block takes
+/// what it still needs, the rest goes on to the next block, and every block that has everything
+/// leaves the queue. That happens at two moments only:
+///   - when a block is queued: items you already carry that no block has claimed yet;
+///   - after a withdrawal at a conveyor port: what you pulled (plus anything else unclaimed you carry).
+/// Welding is never watched. Items credited to a block stay credited even if you put them back in a
+/// container; the next withdrawal only fetches what is still missing.
 /// </summary>
 internal static class Planner
 {
@@ -25,6 +30,11 @@ internal static class Planner
     private static readonly List<PlannerEntry> Entries = new();
     // How many of each needed item (by item GUID) the player carries right now, for the HUD.
     private static Dictionary<string, int> _carried = new();
+    // Item GUID -> how many of the items in the player's hands are already credited to a block
+    // (queued or already done), so the same Steel Plate is never counted for two blocks. When the
+    // player holds fewer than this (welded them, or put them back), it shrinks to match.
+    // Not saved: after a world reload, items in hand count as unclaimed again.
+    private static readonly Dictionary<string, int> _claimed = new();
     // A short message shown under the queue ("Queued Armor Block (3/16)") and when it disappears.
     private static string? _notification;
     private static DateTime _notificationUntil;
@@ -36,9 +46,13 @@ internal static class Planner
     /// <summary>How many blocks are queued.</summary>
     public static int Count { get { lock (Lock) return Entries.Count; } }
 
-    /// <summary>Adds a block to the end of the queue. Fails when the queue is full or the block
-    /// needs nothing; <paramref name="message"/> says what happened either way.</summary>
-    public static bool TryAdd(PlannerEntry entry, out string message)
+    /// <summary>
+    /// Adds a block to the end of the queue. Fails when the queue is full or the block needs nothing.
+    /// When <paramref name="carried"/> is given (what the player holds now, by item GUID), unclaimed
+    /// carried items are credited to the queue first in, first out, so a block you can already build
+    /// in full is reported and leaves straight away. <paramref name="message"/> says what happened.
+    /// </summary>
+    public static bool TryAdd(PlannerEntry entry, IReadOnlyDictionary<string, int>? carried, out string message)
     {
         lock (Lock)
         {
@@ -48,13 +62,20 @@ internal static class Planner
                 message = $"Queue full ({PlannerConfig.Current.QueueLimit} blocks)";
                 return false;
             }
-            if (entry.Items.Count == 0)
+            if (entry.IsDone)
             {
                 message = $"{entry.BlockName} needs no more components";
                 return false;
             }
             Entries.Add(entry);
-            message = $"Queued {entry.BlockName} ({Entries.Count}/{PlannerConfig.Current.QueueLimit})";
+            if (carried != null)
+            {
+                ShrinkClaims(carried);
+                Credit(UnclaimedLocked(carried));
+            }
+            message = entry.IsDone
+                ? $"You already carry everything for {entry.BlockName}"
+                : $"Queued {entry.BlockName} ({Entries.Count}/{PlannerConfig.Current.QueueLimit})";
             Changed();
             return true;
         }
@@ -69,6 +90,7 @@ internal static class Planner
             int idx = Entries.FindLastIndex(e => e.BlockKey == blockKey);
             if (idx < 0)
                 return $"{blockName} is not in the queue";
+            Release(Entries[idx]);
             Entries.RemoveAt(idx);
             Changed();
             return $"Removed {blockName} ({Entries.Count}/{PlannerConfig.Current.QueueLimit})";
@@ -82,10 +104,11 @@ internal static class Planner
         {
             if (Entries.Count == 0)
                 return null;
-            string name = Entries[^1].BlockName;
+            var last = Entries[^1];
+            Release(last);
             Entries.RemoveAt(Entries.Count - 1);
             Changed();
-            return name;
+            return last.BlockName;
         }
     }
 
@@ -122,6 +145,7 @@ internal static class Planner
         {
             _worldKey = worldKey;
             Entries.Clear();
+            _claimed.Clear();
             int skipped = 0;
             try
             {
@@ -138,6 +162,8 @@ internal static class Planner
                             skipped++;
                             continue;
                         }
+                        if (e.IsDone)
+                            continue;   // nothing left to collect
                         if (Entries.Count < PlannerConfig.Current.QueueLimit)
                             Entries.Add(e);
                     }
@@ -187,6 +213,7 @@ internal static class Planner
         {
             _worldKey = null;
             Entries.Clear();
+            _claimed.Clear();
             _carried = new();
             RebuildHud();
         }
@@ -214,51 +241,66 @@ internal static class Planner
         }
     }
 
-    /// <summary>Empties the queue (clear key).</summary>
+    /// <summary>Empties the queue (clear key) and starts over: items in hand count as unclaimed again.</summary>
     public static void Clear()
     {
         lock (Lock)
         {
             Entries.Clear();
+            _claimed.Clear();
             Changed();
         }
     }
 
-    /// <summary>Total of every queued entry's items, in first-seen order.</summary>
-    public static List<ItemNeed> TotalNeeds()
+    /// <summary>What every queued block still needs, added up, in first-seen order (withdraw, produce).</summary>
+    public static List<ItemNeed> TotalRemaining()
     {
         lock (Lock)
-            return Sum(Entries);
+            return Sum(Entries.SelectMany(e => e.Remaining));
+    }
+
+    /// <summary>A full set for every queued block, ignoring anything already credited (Ctrl+withdraw).</summary>
+    public static List<ItemNeed> TotalFullSet()
+    {
+        lock (Lock)
+            return Sum(Entries.SelectMany(e => e.Items));
     }
 
     /// <summary>
-    /// After a withdrawal: hand the items the player now carries to the entries in queue order and
-    /// drop every entry that is fully covered. Returns how many entries were removed.
+    /// After a withdrawal. <paramref name="carriedBefore"/> is what the player held just before it and
+    /// <paramref name="pulled"/> what it moved, both by item GUID. The pulled items, plus (when
+    /// <paramref name="includeUnclaimed"/>) anything held before that no block had claimed, are
+    /// credited to the queue, oldest block first. Returns how many blocks became complete and left.
     /// </summary>
-    public static int RemoveSatisfied(IReadOnlyDictionary<string, int> carried)
+    public static int CreditPull(IReadOnlyDictionary<string, int> carriedBefore, IReadOnlyDictionary<string, int> pulled,
+        bool includeUnclaimed)
     {
         lock (Lock)
         {
-            // "pool" is what's left of the carried items after earlier entries took their share.
-            var pool = new Dictionary<string, int>(carried);
-            int removed = 0;
-            for (int i = 0; i < Entries.Count; i++)
-            {
-                var entry = Entries[i];
-                bool covered = entry.Items.All(n => pool.TryGetValue(n.Id, out int have) && have >= n.Amount);
-                if (!covered)
-                    continue;   // not enough for this one; later (smaller) entries may still fit
-                foreach (var n in entry.Items)
-                    pool[n.Id] -= n.Amount;
-                // Remove it and step back one, so the loop doesn't skip the next entry.
-                Entries.RemoveAt(i--);
-                removed++;
-            }
-            if (removed > 0)
-                Changed();
-            else
-                RebuildHud();
+            ShrinkClaims(carriedBefore);
+            var amounts = includeUnclaimed ? UnclaimedLocked(carriedBefore) : new Dictionary<string, int>();
+            foreach (var (id, n) in pulled)
+                amounts[id] = amounts.GetValueOrDefault(id) + n;
+            int removed = Credit(amounts);
+            Changed();
             return removed;
+        }
+    }
+
+    /// <summary>How many of this item in the player's hands are already credited to a block.</summary>
+    public static int Claimed(string itemId)
+    {
+        lock (Lock)
+            return _claimed.GetValueOrDefault(itemId);
+    }
+
+    /// <summary>What the player carries that no block has claimed yet, by item GUID.</summary>
+    public static Dictionary<string, int> Unclaimed(IReadOnlyDictionary<string, int> carried)
+    {
+        lock (Lock)
+        {
+            ShrinkClaims(carried);
+            return UnclaimedLocked(carried);
         }
     }
 
@@ -268,6 +310,7 @@ internal static class Planner
         lock (Lock)
         {
             _carried = carried;
+            ShrinkClaims(carried);
             RebuildHud();
         }
     }
@@ -296,23 +339,75 @@ internal static class Planner
         }
     }
 
-    /// <summary>Adds up the items of several entries into one list, one line per item type,
-    /// in the order each item type first appears.</summary>
-    private static List<ItemNeed> Sum(IEnumerable<PlannerEntry> entries)
+    // ------------------------------------------------------------------ crediting (caller holds the lock)
+
+    /// <summary>
+    /// The player holds fewer of an item than are claimed: the difference was welded or put back in a
+    /// container. The blocks keep their credit (nothing is re-added to the queue); the claim just can't
+    /// be bigger than what is actually in hand, so later withdrawals count again.
+    /// </summary>
+    private static void ShrinkClaims(IReadOnlyDictionary<string, int> carried)
+    {
+        foreach (var id in _claimed.Keys.ToList())
+            if (carried.TryGetValue(id, out int have) && have < _claimed[id])
+                SetClaim(id, have);
+    }
+
+    /// <summary>What is held beyond the claims, by item GUID (never negative).</summary>
+    private static Dictionary<string, int> UnclaimedLocked(IReadOnlyDictionary<string, int> carried) =>
+        carried.ToDictionary(p => p.Key, p => Math.Max(0, p.Value - _claimed.GetValueOrDefault(p.Key)));
+
+    /// <summary>
+    /// Hands out <paramref name="amounts"/> (by item GUID) to the queued blocks, oldest first: each
+    /// block takes what it still needs and passes the rest on. Whatever is handed out becomes claimed.
+    /// Blocks that now have everything leave the queue. Returns how many left.
+    /// </summary>
+    private static int Credit(IReadOnlyDictionary<string, int> amounts)
+    {
+        var pool = amounts.Where(p => p.Value > 0).ToDictionary(p => p.Key, p => p.Value);
+        foreach (var entry in Entries)
+            foreach (var id in pool.Keys.ToList())
+            {
+                int taken = entry.Take(id, pool[id]);
+                if (taken == 0)
+                    continue;
+                pool[id] -= taken;
+                SetClaim(id, _claimed.GetValueOrDefault(id) + taken);
+            }
+        return Entries.RemoveAll(e => e.IsDone);
+    }
+
+    /// <summary>A block was removed by hand: its credited items in hand are free for other blocks again.</summary>
+    private static void Release(PlannerEntry entry)
+    {
+        foreach (var id in entry.Items.Select(n => n.Id).Distinct())
+            SetClaim(id, _claimed.GetValueOrDefault(id) - entry.Credited(id));
+    }
+
+    private static void SetClaim(string id, int amount)
+    {
+        if (amount > 0)
+            _claimed[id] = amount;
+        else
+            _claimed.Remove(id);
+    }
+
+    /// <summary>Adds up item amounts into one list, one line per item type, in the order each item
+    /// type first appears.</summary>
+    private static List<ItemNeed> Sum(IEnumerable<ItemNeed> needs)
     {
         var order = new List<string>();
         var totals = new Dictionary<string, (string Name, int Amount)>();
-        foreach (var e in entries)
-            foreach (var n in e.Items)
+        foreach (var n in needs)
+        {
+            if (totals.TryGetValue(n.Id, out var t))
+                totals[n.Id] = (t.Name, t.Amount + n.Amount);
+            else
             {
-                if (totals.TryGetValue(n.Id, out var t))
-                    totals[n.Id] = (t.Name, t.Amount + n.Amount);
-                else
-                {
-                    totals[n.Id] = (n.Name, n.Amount);
-                    order.Add(n.Id);
-                }
+                totals[n.Id] = (n.Name, n.Amount);
+                order.Add(n.Id);
             }
+        }
         return order.Select(id => new ItemNeed(id, totals[id].Name, totals[id].Amount)).ToList();
     }
 
@@ -321,10 +416,12 @@ internal static class Planner
     ///   BUILD PLANNER  3/16
     ///     Light Armor Block x2
     ///     Small Cargo Container
-    ///   Components (carried / needed):
-    ///     ok Steel Plate  25/25
+    ///   Still to get (in hand / left):
+    ///     ok Steel Plate  15/15
     ///        Computer  0/8
-    /// Lines starting with "  ok" are drawn green by the HUD. Caller holds the lock.
+    /// "left" is what the queued blocks still need after everything already credited to them; "in
+    /// hand" is what you carry that no block has claimed yet. Lines starting with "  ok" are drawn
+    /// green by the HUD. Caller holds the lock.
     /// </summary>
     private static void RebuildHud()
     {
@@ -335,10 +432,10 @@ internal static class Planner
             // Same block queued several times: one line with "xN".
             foreach (var group in Entries.GroupBy(e => e.BlockName))
                 lines.Add(group.Count() > 1 ? $"  {group.Key} x{group.Count()}" : $"  {group.Key}");
-            lines.Add("Components (carried / needed):");
-            foreach (var n in Sum(Entries))
+            lines.Add("Still to get (in hand / left):");
+            foreach (var n in Sum(Entries.SelectMany(e => e.Remaining)))
             {
-                _carried.TryGetValue(n.Id, out int have);
+                int have = Math.Max(0, _carried.GetValueOrDefault(n.Id) - _claimed.GetValueOrDefault(n.Id));
                 string mark = have >= n.Amount ? "  ok " : "     ";
                 lines.Add($"{mark}{n.Name}  {Math.Min(have, n.Amount)}/{n.Amount}");
             }
